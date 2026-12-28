@@ -11,6 +11,7 @@ struct SavedState {
     dsp::DspParams dsp;
     std::wstring inputDeviceId;
     std::wstring outputDeviceId;
+    bool liveApoSync = true;
 };
 
 std::wstring getDeviceConfigPath(); // %APPDATA%\SplitAmpEQ\SplitAmpEQ.ini

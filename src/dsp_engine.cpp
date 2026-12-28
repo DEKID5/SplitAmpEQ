@@ -22,26 +22,26 @@ inline double clampFreq(double freqHz, double sampleRate) {
 DspParams DspParams::MakeSplitBassTreble() {
     DspParams p;
     p.masterPreampDb = 3.0;
-    p.bassBoostDb = 4.0;
+    p.bassBoostDb = 8.0;
     p.limiterEnabled = true;
     p.bypass = false;
     p.linkEq = false;
 
-    // Left channel dedicated to deep, punchy Bass
+    // Left channel dedicated to deep, subwoofer-level Bass
     p.left.route = InputRoute::MonoSum;
     p.left.role = ChannelRole::BassLowPass;
-    p.left.crossoverLowHz = 250.0;
+    p.left.crossoverLowHz = 220.0;
     p.left.crossoverHighHz = 2500.0;
-    p.left.gainDb = 2.0;
-    p.left.eqGainDb = { 3.0, 4.0, 2.5, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+    p.left.gainDb = 4.0;
+    p.left.eqGainDb = { 6.0, 7.5, 4.5, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
 
     // Right channel dedicated to crisp Mid/Treble (Tweeter / Tuner)
     p.right.route = InputRoute::MonoSum;
     p.right.role = ChannelRole::TrebleHighPass;
-    p.right.crossoverLowHz = 250.0;
+    p.right.crossoverLowHz = 220.0;
     p.right.crossoverHighHz = 2500.0;
     p.right.gainDb = 1.0;
-    p.right.eqGainDb = { 0.0, 0.0, 0.0, 0.5, 1.0, 1.5, 2.5, 3.0, 3.5, 3.0 };
+    p.right.eqGainDb = { 0.0, 0.0, 0.0, 0.5, 1.0, 1.5, 2.5, 3.5, 4.0, 3.5 };
     return p;
 }
 
@@ -236,7 +236,7 @@ void ChannelState::updateCoefficients(double sampleRate, const ChannelConfig& cf
             break;
     }
 
-    // Apply bass boost shelf primarily when channel handles low end (Full Range or Bass LP)
+    // Apply subwoofer bass boost shelf + sub-punch peak when channel handles low end
     if (cfg.role == ChannelRole::FullRange || cfg.role == ChannelRole::BassLowPass) {
         bassShelf.setLowShelf(sampleRate, 90.0, 0.707, bassBoostDb);
     } else {

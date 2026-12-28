@@ -84,6 +84,12 @@ void appendApoChannelFilters(std::wostringstream& out, const wchar_t* chName, co
         return;
     }
 
+    // Subtle phase invert support for Equalizer APO
+    if (cfg.invertPhase) {
+        out << L"# Phase invert\n";
+        out << L"Copy: " << chName << L"=-1*" << chName << L"\n";
+    }
+
     if (std::abs(cfg.gainDb) >= 0.05) {
         out << L"Preamp: " << std::fixed << std::setprecision(1) << cfg.gainDb << L" dB\n";
     }
@@ -113,6 +119,11 @@ void appendApoChannelFilters(std::wostringstream& out, const wchar_t* chName, co
 
     if ((cfg.role == dsp::ChannelRole::FullRange || cfg.role == dsp::ChannelRole::BassLowPass) && std::abs(bassBoostDb) >= 0.05) {
         out << L"Filter: ON LSC Fc 90 Hz Gain " << std::fixed << std::setprecision(1) << bassBoostDb << L" dB Q 0.707\n";
+        // Extra tight sub-punch resonance around 65 Hz for real subwoofer thump on USB speakers
+        double subPunch = std::min(8.0, bassBoostDb * 0.4);
+        if (subPunch >= 0.5) {
+            out << L"Filter: ON PK Fc 65 Hz Gain " << std::fixed << std::setprecision(1) << subPunch << L" dB Q 1.0\n";
+        }
     }
 
     for (int i = 0; i < dsp::kNumEqBands; ++i) {
@@ -178,6 +189,7 @@ bool saveStateToIni(const std::wstring& path, const SavedState& state) {
     saveToIni(path, state.dsp);
     WritePrivateProfileStringW(L"Devices", L"InputId", state.inputDeviceId.c_str(), path.c_str());
     WritePrivateProfileStringW(L"Devices", L"OutputId", state.outputDeviceId.c_str(), path.c_str());
+    writeInt(path, L"Master", L"LiveApoSync", state.liveApoSync ? 1 : 0);
     return true;
 }
 
@@ -191,6 +203,7 @@ bool loadStateFromIni(const std::wstring& path, SavedState& state) {
     GetPrivateProfileStringW(L"Devices", L"OutputId", L"", outBuf, 512, path.c_str());
     state.inputDeviceId = inBuf;
     state.outputDeviceId = outBuf;
+    state.liveApoSync = readInt(path, L"Master", L"LiveApoSync", state.liveApoSync ? 1 : 0) != 0;
     return true;
 }
 
@@ -242,7 +255,8 @@ std::wstring buildEqualizerApoConfig(const dsp::DspParams& params) {
 
     out << L"Preamp: " << std::fixed << std::setprecision(1) << params.masterPreampDb << L" dB\n\n";
 
-    // Channel routing matrix
+    // Channel routing matrix (explicitly scoped to all channels)
+    out << L"Channel: all\n";
     out << L"# Dedicated Left & Right Input Routing\n";
     out << L"Copy: L=" << routeExpr(params.left.route, true)
         << L" R=" << routeExpr(params.right.route, false) << L"\n";

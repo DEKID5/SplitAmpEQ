@@ -30,6 +30,7 @@ constexpr COLORREF kColGreen = RGB(47, 211, 138);
 constexpr COLORREF kColRed = RGB(255, 77, 90);
 
 constexpr UINT_PTR kTimerIdMeters = 1;
+constexpr UINT_PTR kTimerIdApoSync = 2;
 constexpr UINT WM_TRAYICON = WM_APP + 101;
 constexpr UINT kTrayIconId = 1;
 
@@ -89,6 +90,7 @@ enum ControlId : int {
     ID_SLD_SURROUND_WIDTH,
     ID_SLD_SURROUND_DEPTH,
     ID_CHK_AUTOSTART,
+    ID_CHK_LIVE_APO,
 };
 
 struct AppState {
@@ -105,6 +107,7 @@ struct AppState {
     bool reallyExit = false;
     bool trayTipShown = false;
     bool startInBackground = false;
+    bool liveApoSync = false;
     NOTIFYICONDATAW nid{};
 
     float meterPeakL = 0.0f;
@@ -157,6 +160,7 @@ struct AppState {
     HWND hSldSurroundWidth = nullptr, hSldSurroundDepth = nullptr;
     HWND hLblSurroundWidth = nullptr, hLblSurroundDepth = nullptr;
     HWND hChkAutoStart = nullptr;
+    HWND hChkLiveApo = nullptr;
 
     RECT graphRect{ 20, 134, 880, 314 };
     RECT meterRect{ 894, 134, 1054, 314 };
@@ -177,6 +181,7 @@ std::wstring getExeDirIniPath() {
 void saveCurrentState(const AppState& app) {
     presets::SavedState st;
     st.dsp = app.params;
+    st.liveApoSync = app.liveApoSync;
     int inIdx = static_cast<int>(SendMessageW(app.hCmbInput, CB_GETCURSEL, 0, 0));
     int outIdx = static_cast<int>(SendMessageW(app.hCmbOutput, CB_GETCURSEL, 0, 0));
     if (inIdx >= 0 && inIdx < static_cast<int>(app.inputDevices.size())) {
@@ -186,6 +191,20 @@ void saveCurrentState(const AppState& app) {
         st.outputDeviceId = app.outputDevices[outIdx].id;
     }
     presets::saveStateToIni(getExeDirIniPath(), st);
+}
+
+void writeLiveApoConfigNow(AppState& app) {
+    if (!app.liveApoSync || !presets::isEqualizerApoInstalled()) return;
+    std::wstring path = presets::defaultEqualizerApoConfigPath() + L"\\config.txt";
+    if (presets::exportEqualizerApoFile(path, app.params)) {
+        SetWindowTextW(app.hLblStatus, L"Live APO Synced");
+    }
+}
+
+void scheduleLiveApoSync(AppState& app) {
+    if (!app.liveApoSync || !app.hWnd || !presets::isEqualizerApoInstalled()) return;
+    // Debounce writes (45 ms) so slider drags feel instant and apply system-wide immediately
+    SetTimer(app.hWnd, kTimerIdApoSync, 45, nullptr);
 }
 
 void applySavedDevices(AppState& app, const std::wstring& inId, const std::wstring& outId) {
@@ -378,6 +397,9 @@ void syncUiFromParams(AppState& app) {
     app.dsp.setParams(app.params);
     InvalidateRect(app.hWnd, &app.graphRect, FALSE);
     UpdateWindow(app.hWnd);
+    if (!app.syncingUi) {
+        scheduleLiveApoSync(app);
+    }
 }
 
 void initTrayIcon(AppState& app) {
@@ -734,8 +756,11 @@ void createUi(HWND hwnd, AppState& app) {
     makeButton(hwnd, L"L: Treble  /  R: Bass (Swap)", ID_BTN_PRESET_SWAP, 298, 98, 176, 26, app.fontSmall);
     makeButton(hwnd, L"Rich USB Stereo", ID_BTN_PRESET_RICH, 482, 98, 130, 26, app.fontSmall);
     makeButton(hwnd, L"Flat Neutral", ID_BTN_PRESET_FLAT, 620, 98, 100, 26, app.fontSmall);
-    app.hChkAutoStart = makeCheck(hwnd, L"Start with Windows (background)", ID_CHK_AUTOSTART, 748, 100, 230, 22, app.fontSmall);
+    app.hChkAutoStart = makeCheck(hwnd, L"Start with Windows (background)", ID_CHK_AUTOSTART, 732, 100, 210, 22, app.fontSmall);
     Button_SetCheck(app.hChkAutoStart, presets::isRunOnStartupEnabled() ? BST_CHECKED : BST_UNCHECKED);
+    app.hChkLiveApo = makeCheck(hwnd, L"Live APO Sync", ID_CHK_LIVE_APO, 948, 100, 108, 22, app.fontSmall);
+    app.liveApoSync = presets::isEqualizerApoInstalled();
+    Button_SetCheck(app.hChkLiveApo, app.liveApoSync ? BST_CHECKED : BST_UNCHECKED);
 
     // Helper for channel crossover card controls
     auto fillRouteCombo = [](HWND cb) {
@@ -815,8 +840,8 @@ void createUi(HWND hwnd, AppState& app) {
     app.hLblMaster = makeLabel(hwnd, L"Preamp / Amp: +3.0 dB", 768, 526, 260, 16, app.fontSmall);
     app.hSldMaster = makeSlider(hwnd, ID_SLD_MASTER_PREAMP, 766, 542, 268, 22, 0, 300); // -12 to +18 dB
 
-    app.hLblBass = makeLabel(hwnd, L"Bass Boost (90 Hz): +4.0 dB", 768, 566, 260, 16, app.fontSmall);
-    app.hSldBass = makeSlider(hwnd, ID_SLD_BASS_BOOST, 766, 582, 268, 22, 0, 120); // 0 to +12 dB
+    app.hLblBass = makeLabel(hwnd, L"Bass Boost (90 Hz): +8.0 dB", 768, 566, 260, 16, app.fontSmall);
+    app.hSldBass = makeSlider(hwnd, ID_SLD_BASS_BOOST, 766, 582, 268, 22, 0, 180); // 0 to +18 dB subwoofer boost
 
     app.hChkSurround = makeCheck(hwnd, L"Enable 3D Surround Sound", ID_CHK_SURROUND, 768, 608, 200, 20, app.fontSmall);
 
@@ -833,11 +858,17 @@ void createUi(HWND hwnd, AppState& app) {
     populateDevices(app);
     presets::SavedState loaded;
     loaded.dsp = app.params;
+    loaded.liveApoSync = presets::isEqualizerApoInstalled();
     if (presets::loadStateFromIni(getExeDirIniPath(), loaded)) {
         app.params = loaded.dsp;
+        app.liveApoSync = loaded.liveApoSync && presets::isEqualizerApoInstalled();
         applySavedDevices(app, loaded.inputDeviceId, loaded.outputDeviceId);
     }
+    Button_SetCheck(app.hChkLiveApo, app.liveApoSync ? BST_CHECKED : BST_UNCHECKED);
     syncUiFromParams(app);
+    if (app.liveApoSync) {
+        writeLiveApoConfigNow(app);
+    }
     initTrayIcon(app);
 
     if (app.startInBackground) {
@@ -934,6 +965,7 @@ void onSliderMoved(AppState& app, HWND slider) {
     app.dsp.setParams(app.params);
     InvalidateRect(app.hWnd, &app.graphRect, FALSE);
     UpdateWindow(app.hWnd); // Force instant visual response on every slider drag pixel
+    scheduleLiveApoSync(app);
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -1066,11 +1098,22 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     }
                     return 0;
                 }
+                case ID_CHK_LIVE_APO:
+                    app.liveApoSync = (Button_GetCheck(app.hChkLiveApo) == BST_CHECKED);
+                    if (app.liveApoSync) {
+                        writeLiveApoConfigNow(app);
+                    } else {
+                        SetWindowTextW(app.hLblStatus, L"Live APO Sync Off");
+                    }
+                    return 0;
                 case ID_BTN_SAVE_INI: {
                     saveCurrentState(app);
                     bool autoStart = (Button_GetCheck(app.hChkAutoStart) == BST_CHECKED);
                     presets::setRunOnStartup(autoStart, getExePath());
-                    SetWindowTextW(app.hLblStatus, L"All Settings Saved!");
+                    if (app.liveApoSync) {
+                        writeLiveApoConfigNow(app);
+                    }
+                    SetWindowTextW(app.hLblStatus, L"All Saved + Live!");
                     return 0;
                 }
                 case ID_BTN_LOAD_INI: {
@@ -1102,6 +1145,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             app.dsp.setParams(app.params);
             InvalidateRect(hwnd, &app.graphRect, FALSE);
             UpdateWindow(hwnd);
+            scheduleLiveApoSync(app);
             return 0;
         }
 
@@ -1129,6 +1173,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
 
         case WM_TIMER:
+            if (wParam == kTimerIdApoSync) {
+                KillTimer(hwnd, kTimerIdApoSync);
+                writeLiveApoConfigNow(app);
+                return 0;
+            }
             if (wParam == kTimerIdMeters) {
                 auto m = app.dsp.consumeMeters();
                 app.meterPeakL = std::max(m.peakLeft, app.meterPeakL * 0.86f);
