@@ -143,6 +143,65 @@ int main() {
         return 1;
     }
 
+    // 7. Test 32 Hz LR4 Subsonic High-Pass attenuates 16 Hz waste energy on subwoofer path
+    auto sub = dsp::DspParams::MakeSplitBassTreble();
+    engine.setParams(sub);
+    auto infrasonic = measureSine(engine, 16.0, 0.4f);
+    auto audibleBass = measureSine(engine, 80.0, 0.4f);
+    std::cout << "[Subsonic 16Hz] Left RMS=" << infrasonic.left << "  vs 80Hz RMS=" << audibleBass.left << "\n";
+    if (infrasonic.left > audibleBass.left * 0.20) {
+        std::cerr << "FAIL: 32 Hz LR4 subsonic filter did not attenuate 16 Hz sub-bass!\n";
+        return 1;
+    }
+
+    // 8. Test Mono Bass Summing captures bass panned hard-Right onto Left subwoofer even if route=LeftOnly
+    auto panned = dsp::DspParams::MakeSplitBassTreble();
+    panned.left.route = dsp::InputRoute::LeftOnly; // Must still mono-sum for BassLowPass!
+    engine.setParams(panned);
+    engine.setSampleRate(48000.0);
+    engine.resetState();
+    std::vector<float> panBuf(4800 * 2, 0.0f);
+    for (size_t i = 0; i < 4800; ++i) {
+        float s = 0.4f * static_cast<float>(std::sin(2.0 * kPi * 80.0 * i / 48000.0));
+        panBuf[i * 2] = 0.0f;      // Silence on Left input
+        panBuf[i * 2 + 1] = s;     // 80 Hz bass panned hard Right
+    }
+    engine.processBuffer(panBuf.data(), 4800);
+    double panSumL = 0.0;
+    for (size_t i = 2400; i < 4800; ++i) {
+        panSumL += panBuf[i * 2] * panBuf[i * 2];
+    }
+    double panRmsL = std::sqrt(panSumL / 2400.0);
+    std::cout << "[Mono Sum Pan] Right-only 80Hz -> Sub Left RMS=" << panRmsL << "\n";
+    if (panRmsL < 0.20) {
+        std::cerr << "FAIL: Mono bass summing missed bass panned to Right channel!\n";
+        return 1;
+    }
+
+    // 9. Test -0.5 dBFS (0.94406) brickwall ceiling strictly holds on extreme +18 dB peak input
+    auto ceilTest = dsp::DspParams::MakeRichUsbStereo();
+    ceilTest.masterPreampDb = 18.0;
+    ceilTest.limiterEnabled = true;
+    engine.setParams(ceilTest);
+    engine.setSampleRate(48000.0);
+    engine.resetState();
+    std::vector<float> peakBuf(2048 * 2, 0.0f);
+    for (size_t i = 0; i < 2048; ++i) {
+        float s = 0.95f * static_cast<float>(std::sin(2.0 * kPi * 1000.0 * i / 48000.0));
+        peakBuf[i * 2] = s;
+        peakBuf[i * 2 + 1] = s;
+    }
+    engine.processBuffer(peakBuf.data(), 2048);
+    float maxPeak = 0.0f;
+    for (float v : peakBuf) {
+        if (std::abs(v) > maxPeak) maxPeak = std::abs(v);
+    }
+    std::cout << "[-0.5 dBFS]    Max Peak=" << maxPeak << " (ceiling 0.94406)\n";
+    if (maxPeak > 0.9441f) {
+        std::cerr << "FAIL: Output exceeded -0.5 dBFS brickwall ceiling!\n";
+        return 1;
+    }
+
     std::cout << "ALL DSP TESTS PASSED.\n";
     return 0;
 }

@@ -21,27 +21,28 @@ inline double clampFreq(double freqHz, double sampleRate) {
 
 DspParams DspParams::MakeSplitBassTreble() {
     DspParams p;
-    p.masterPreampDb = 3.0;
-    p.bassBoostDb = 8.0;
-    p.limiterEnabled = true;
+    // Ideal starting values for a 5V USB Class-D amplifier pushing a passive subwoofer + satellite
+    p.masterPreampDb = 0.0;      // Clean headroom for 5V rail
+    p.bassBoostDb = 6.0;         // Punchy 90 Hz low-shelf (protected by 32 Hz subsonic HPF)
+    p.limiterEnabled = true;     // Smooth soft-knee + -0.5 dBFS brickwall limiter
     p.bypass = false;
     p.linkEq = false;
 
-    // Left channel dedicated to deep, subwoofer-level Bass
+    // Left channel dedicated to Subwoofer (mono-summed, 32 Hz LR4 HPF + 150 Hz LR4 LPF)
     p.left.route = InputRoute::MonoSum;
     p.left.role = ChannelRole::BassLowPass;
-    p.left.crossoverLowHz = 220.0;
+    p.left.crossoverLowHz = 150.0;
     p.left.crossoverHighHz = 2500.0;
-    p.left.gainDb = 4.0;
-    p.left.eqGainDb = { 6.0, 7.5, 4.5, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+    p.left.gainDb = 3.0;         // +3.0 dB independent subwoofer gain trim
+    p.left.eqGainDb = { 2.0, 4.5, 3.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
 
-    // Right channel dedicated to crisp Mid/Treble (Tweeter / Tuner)
+    // Right channel dedicated to Satellite Speaker (150 Hz LR4 HPF)
     p.right.route = InputRoute::MonoSum;
     p.right.role = ChannelRole::TrebleHighPass;
-    p.right.crossoverLowHz = 220.0;
+    p.right.crossoverLowHz = 150.0;
     p.right.crossoverHighHz = 2500.0;
-    p.right.gainDb = 1.0;
-    p.right.eqGainDb = { 0.0, 0.0, 0.0, 0.5, 1.0, 1.5, 2.5, 3.5, 4.0, 3.5 };
+    p.right.gainDb = 0.0;        // 0.0 dB independent satellite gain trim
+    p.right.eqGainDb = { 0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 2.0, 2.5, 3.0, 2.5 };
     return p;
 }
 
@@ -197,6 +198,8 @@ double Biquad::magnitudeAt(double sampleRate, double freqHz) const {
 }
 
 void ChannelState::reset() {
+    subsonic1.reset();
+    subsonic2.reset();
     xoverLow1.reset();
     xoverLow2.reset();
     xoverHigh1.reset();
@@ -206,6 +209,18 @@ void ChannelState::reset() {
 }
 
 void ChannelState::updateCoefficients(double sampleRate, const ChannelConfig& cfg, double bassBoostDb) {
+    // Persistent filter states (z1/z2) are intentionally NOT reset here
+    // so live parameter changes produce zero clicks or pops across callbacks.
+    if (cfg.role == ChannelRole::BassLowPass) {
+        // 4th-order (24 dB/oct) Linkwitz-Riley subsonic high-pass at 32 Hz
+        // Strips inaudible DC/sub-bass that wastes limited 5V USB amplifier voltage
+        subsonic1.setHighPassButterworth(sampleRate, DspEngine::kSubsonicCutoffHz);
+        subsonic2.setHighPassButterworth(sampleRate, DspEngine::kSubsonicCutoffHz);
+    } else {
+        subsonic1.setIdentity();
+        subsonic2.setIdentity();
+    }
+
     switch (cfg.role) {
         case ChannelRole::FullRange:
             xoverLow1.setIdentity();
@@ -259,8 +274,10 @@ void ChannelState::updateCoefficients(double sampleRate, const ChannelConfig& cf
 float ChannelState::processSample(float x, const ChannelConfig& cfg) {
     if (cfg.muted) return 0.0f;
 
-    // 1. Active crossover (LR4)
+    // 1. Subsonic 32 Hz LR4 HPF (subwoofer protection) + matched LR4 active crossover
     if (cfg.role == ChannelRole::BassLowPass) {
+        x = subsonic1.process(x);
+        x = subsonic2.process(x);
         x = xoverLow1.process(x);
         x = xoverLow2.process(x);
     } else if (cfg.role == ChannelRole::TrebleHighPass) {
@@ -291,6 +308,8 @@ double ChannelState::totalMagnitudeDb(double sampleRate, double freqHz, const Ch
     ChannelState tmp;
     tmp.updateCoefficients(sampleRate, cfg, bassBoostDb);
     double mag = 1.0;
+    mag *= tmp.subsonic1.magnitudeAt(sampleRate, freqHz);
+    mag *= tmp.subsonic2.magnitudeAt(sampleRate, freqHz);
     mag *= tmp.xoverLow1.magnitudeAt(sampleRate, freqHz);
     mag *= tmp.xoverLow2.magnitudeAt(sampleRate, freqHz);
     mag *= tmp.xoverHigh1.magnitudeAt(sampleRate, freqHz);
@@ -375,19 +394,22 @@ void DspEngine::resetState() {
 }
 
 float DspEngine::softLimit(float x, bool& clipped) {
-    constexpr float kThreshold = 0.85f;
+    constexpr float kKneeStart = 0.75f;        // ~-2.5 dBFS transparent knee start
+    constexpr float kCeiling = kLimiterCeiling; // -0.5 dBFS (0.94406f) brickwall ceiling
     float ax = std::abs(x);
-    if (ax <= kThreshold) {
+    if (ax <= kKneeStart) {
         return x;
     }
-    if (ax >= 0.999f) {
+    if (ax >= kCeiling) {
         clipped = true;
     }
-    // Smooth tanh knee between 0.85 and 1.0 so USB speakers never harsh-clip
+    // Smooth tanh soft-knee clipper tapering strictly to -0.5 dBFS brickwall ceiling
+    // Prevents clipped square waves from ever reaching a 5V Class-D USB amplifier chip
     float sign = (x >= 0.0f) ? 1.0f : -1.0f;
-    float excess = (ax - kThreshold) / (1.0f - kThreshold);
-    float limited = kThreshold + (1.0f - kThreshold) * std::tanh(excess);
-    return sign * std::clamp(limited, 0.0f, 0.995f);
+    float range = kCeiling - kKneeStart;
+    float excess = (ax - kKneeStart) / range;
+    float limited = kKneeStart + range * std::tanh(excess);
+    return sign * std::clamp(limited, 0.0f, kCeiling);
 }
 
 void DspEngine::processBuffer(float* stereoFrames, size_t numFrames) {
@@ -444,7 +466,12 @@ void DspEngine::processBuffer(float* stereoFrames, size_t numFrames) {
                 inR = wideR - ambR * depthMix; // Inverted cross-reflection gives out-of-speaker 3D width
             }
 
-            auto selectInput = [&](InputRoute route, bool isLeft) -> float {
+            auto selectInput = [&](InputRoute route, ChannelRole role, bool isLeft) -> float {
+                // Always mono-sum L+R before filtering the subwoofer (BassLowPass) channel
+                // so bass panned to either side is captured and sent to the subwoofer.
+                if (role == ChannelRole::BassLowPass) {
+                    return 0.5f * (inL + inR);
+                }
                 switch (route) {
                     case InputRoute::MonoSum:   return 0.5f * (inL + inR);
                     case InputRoute::LeftOnly:  return inL;
@@ -454,8 +481,8 @@ void DspEngine::processBuffer(float* stereoFrames, size_t numFrames) {
                 }
             };
 
-            float srcL = selectInput(params_.left.route, true) * masterGain;
-            float srcR = selectInput(params_.right.route, false) * masterGain;
+            float srcL = selectInput(params_.left.route, params_.left.role, true) * masterGain;
+            float srcR = selectInput(params_.right.route, params_.right.role, false) * masterGain;
 
             outL = leftState_.processSample(srcL, params_.left);
             outR = rightState_.processSample(srcR, params_.right);

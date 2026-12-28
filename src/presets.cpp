@@ -96,9 +96,12 @@ void appendApoChannelFilters(std::wostringstream& out, const wchar_t* chName, co
 
     switch (cfg.role) {
         case dsp::ChannelRole::BassLowPass:
-            out << L"# LR4 24 dB/oct Low-Pass Crossover (Bass)\n";
-            out << L"Filter: ON LPQ Fc " << std::fixed << std::setprecision(0) << cfg.crossoverLowHz << L" Hz Q 0.707\n";
-            out << L"Filter: ON LPQ Fc " << std::fixed << std::setprecision(0) << cfg.crossoverLowHz << L" Hz Q 0.707\n";
+            out << L"# Subsonic 32 Hz LR4 24 dB/oct High-Pass (protects 5V amp & sub)\n";
+            out << L"Filter: ON HPQ Fc 32 Hz Q 0.7071\n";
+            out << L"Filter: ON HPQ Fc 32 Hz Q 0.7071\n";
+            out << L"# LR4 24 dB/oct Low-Pass Crossover (Subwoofer)\n";
+            out << L"Filter: ON LPQ Fc " << std::fixed << std::setprecision(0) << cfg.crossoverLowHz << L" Hz Q 0.7071\n";
+            out << L"Filter: ON LPQ Fc " << std::fixed << std::setprecision(0) << cfg.crossoverLowHz << L" Hz Q 0.7071\n";
             break;
         case dsp::ChannelRole::TrebleHighPass:
             out << L"# LR4 24 dB/oct High-Pass Crossover (Treble/Tweeter)\n";
@@ -256,10 +259,17 @@ std::wstring buildEqualizerApoConfig(const dsp::DspParams& params) {
     out << L"Preamp: " << std::fixed << std::setprecision(1) << params.masterPreampDb << L" dB\n\n";
 
     // Channel routing matrix (explicitly scoped to all channels)
+    // Always mono-sum any BassLowPass (subwoofer) channel so panned bass is never lost
+    std::wstring leftRoute = (params.left.role == dsp::ChannelRole::BassLowPass)
+        ? L"0.5*L+0.5*R"
+        : routeExpr(params.left.route, true);
+    std::wstring rightRoute = (params.right.role == dsp::ChannelRole::BassLowPass)
+        ? L"0.5*L+0.5*R"
+        : routeExpr(params.right.route, false);
+
     out << L"Channel: all\n";
     out << L"# Dedicated Left & Right Input Routing\n";
-    out << L"Copy: L=" << routeExpr(params.left.route, true)
-        << L" R=" << routeExpr(params.right.route, false) << L"\n";
+    out << L"Copy: L=" << leftRoute << L" R=" << rightRoute << L"\n";
     if (params.surroundEnabled) {
         double w = 1.0 + std::clamp(params.surroundWidth, 0.0, 1.0) * 1.15;
         double a = 0.5 * (1.0 + w);

@@ -88,6 +88,7 @@ struct Biquad {
 
 struct ChannelState {
     // Two cascaded 2nd-order Butterworth sections = Linkwitz-Riley 4th-order (24 dB/oct)
+    Biquad subsonic1, subsonic2;   // 32 Hz LR4 High-Pass (subwoofer protection for 5V amps)
     Biquad xoverLow1, xoverLow2;
     Biquad xoverHigh1, xoverHigh2;
     Biquad bassShelf;
@@ -111,6 +112,9 @@ struct MeterSnapshot {
 
 class DspEngine {
 public:
+    static constexpr double kSubsonicCutoffHz = 32.0;    // 4th-order LR4 high-pass on subwoofer path
+    static constexpr float kLimiterCeiling = 0.94406088f; // -0.5 dBFS brickwall ceiling for 5V Class-D amps
+
     DspEngine();
 
     void setSampleRate(double sampleRate);
