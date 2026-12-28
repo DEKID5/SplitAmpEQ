@@ -1,0 +1,13 @@
+# Build output
+build/
+out/
+.vs/
+*.user
+*.suo
+*.pdb
+*.ilk
+*.obj
+*.exe
+
+# Local runtime config
+*.ini

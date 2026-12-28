@@ -1,0 +1,148 @@
+#include "dsp_engine.h"
+
+#include <cmath>
+#include <iostream>
+#include <vector>
+
+namespace {
+constexpr double kPi = 3.14159265358979323846;
+
+struct RmsResult {
+    double left;
+    double right;
+};
+
+RmsResult measureSine(dsp::DspEngine& engine, double freqHz, float amp = 0.4f) {
+    constexpr double sr = 48000.0;
+    constexpr size_t totalFrames = 4800; // 100 ms (settles filters cleanly)
+    constexpr size_t skipFrames = 2400;  // measure second half
+    engine.setSampleRate(sr);
+    engine.resetState();
+
+    std::vector<float> buf(totalFrames * 2, 0.0f);
+    for (size_t i = 0; i < totalFrames; ++i) {
+        float s = amp * static_cast<float>(std::sin(2.0 * kPi * freqHz * i / sr));
+        buf[i * 2] = s;
+        buf[i * 2 + 1] = s;
+    }
+
+    engine.processBuffer(buf.data(), totalFrames);
+
+    double sumL = 0.0, sumR = 0.0;
+    size_t count = totalFrames - skipFrames;
+    for (size_t i = skipFrames; i < totalFrames; ++i) {
+        double l = buf[i * 2];
+        double r = buf[i * 2 + 1];
+        sumL += l * l;
+        sumR += r * r;
+    }
+    return { std::sqrt(sumL / count), std::sqrt(sumR / count) };
+}
+} // namespace
+
+int main() {
+    dsp::DspEngine engine;
+    auto split = dsp::DspParams::MakeSplitBassTreble();
+    engine.setParams(split);
+
+    // 1. Test 80 Hz Bass -> should be STRONG on Left, heavily attenuated on Right
+    auto bass = measureSine(engine, 80.0);
+    std::cout << "[80 Hz Bass]   Left RMS=" << bass.left << "  Right RMS=" << bass.right << "\n";
+    if (bass.left < 0.25 || bass.right > bass.left * 0.15) {
+        std::cerr << "FAIL: Bass did not route predominantly to Left channel!\n";
+        return 1;
+    }
+
+    // 2. Test 3000 Hz Treble -> should be STRONG on Right, heavily attenuated on Left
+    auto treble = measureSine(engine, 3000.0);
+    std::cout << "[3 kHz Treble] Left RMS=" << treble.left << "  Right RMS=" << treble.right << "\n";
+    if (treble.right < 0.25 || treble.left > treble.right * 0.15) {
+        std::cerr << "FAIL: Treble did not route predominantly to Right channel!\n";
+        return 1;
+    }
+
+    // 3. Test Soft Limiter prevents clipping at extreme +18 dB preamp
+    auto hot = dsp::DspParams::MakeRichUsbStereo();
+    hot.masterPreampDb = 18.0;
+    hot.limiterEnabled = true;
+    engine.setParams(hot);
+    auto hotRes = measureSine(engine, 1000.0, 0.9f);
+    std::cout << "[+18 dB Limit] Left RMS=" << hotRes.left << "  Right RMS=" << hotRes.right << "\n";
+    if (hotRes.left > 1.0 || hotRes.right > 1.0) {
+        std::cerr << "FAIL: Soft limiter allowed signal above 1.0!\n";
+        return 1;
+    }
+
+    // 4. Test Mute toggle completely silences Left while Right keeps playing
+    auto mutedL = dsp::DspParams::MakeFlat();
+    mutedL.left.muted = true;
+    engine.setParams(mutedL);
+    auto muteRes = measureSine(engine, 1000.0, 0.4f);
+    std::cout << "[Mute Left]    Left RMS=" << muteRes.left << "  Right RMS=" << muteRes.right << "\n";
+    if (muteRes.left > 1e-4 || muteRes.right < 0.2f) {
+        std::cerr << "FAIL: Mute Left toggle did not silence Left channel!\n";
+        return 1;
+    }
+
+    // 5. Test Phase Invert flips polarity cleanly
+    auto inv = dsp::DspParams::MakeFlat();
+    inv.left.invertPhase = true;
+    inv.limiterEnabled = false;
+    engine.setParams(inv);
+    std::vector<float> pbuf(200, 0.0f);
+    for (size_t i = 0; i < 100; ++i) {
+        pbuf[i * 2] = 0.25f;
+        pbuf[i * 2 + 1] = 0.25f;
+    }
+    engine.processBuffer(pbuf.data(), 100);
+    if (std::abs(pbuf[100] + 0.25f) > 1e-4 || std::abs(pbuf[101] - 0.25f) > 1e-4) {
+        std::cerr << "FAIL: Phase invert toggle did not invert Left channel!\n";
+        return 1;
+    }
+    std::cout << "[Phase Invert] Left=" << pbuf[100] << "  Right=" << pbuf[101] << "\n";
+
+    // 6. Test 3D Surround Sound widens stereo difference signal
+    auto dry = dsp::DspParams::MakeFlat();
+    dry.surroundEnabled = false;
+    engine.setParams(dry);
+    std::vector<float> sDry(4800 * 2, 0.0f);
+    for (size_t i = 0; i < 4800; ++i) {
+        float s = 0.2f * static_cast<float>(std::sin(2.0 * kPi * 1000.0 * i / 48000.0));
+        sDry[i * 2] = s;       // Pure anti-phase stereo signal
+        sDry[i * 2 + 1] = -s;
+    }
+    engine.processBuffer(sDry.data(), 4800);
+    double dryDiff = 0.0;
+    for (size_t i = 2400; i < 4800; ++i) {
+        double d = sDry[i * 2] - sDry[i * 2 + 1];
+        dryDiff += d * d;
+    }
+    dryDiff = std::sqrt(dryDiff / 2400.0);
+
+    auto sur = dsp::DspParams::MakeFlat();
+    sur.surroundEnabled = true;
+    sur.surroundWidth = 0.8;
+    sur.surroundDepth = 0.6;
+    engine.setParams(sur);
+    std::vector<float> sSur(4800 * 2, 0.0f);
+    for (size_t i = 0; i < 4800; ++i) {
+        float s = 0.2f * static_cast<float>(std::sin(2.0 * kPi * 1000.0 * i / 48000.0));
+        sSur[i * 2] = s;
+        sSur[i * 2 + 1] = -s;
+    }
+    engine.processBuffer(sSur.data(), 4800);
+    double surDiff = 0.0;
+    for (size_t i = 2400; i < 4800; ++i) {
+        double d = sSur[i * 2] - sSur[i * 2 + 1];
+        surDiff += d * d;
+    }
+    surDiff = std::sqrt(surDiff / 2400.0);
+    std::cout << "[3D Surround]  Dry Width RMS=" << dryDiff << "  Surround Width RMS=" << surDiff << "\n";
+    if (surDiff <= dryDiff * 1.25) {
+        std::cerr << "FAIL: 3D Surround did not widen stereo image!\n";
+        return 1;
+    }
+
+    std::cout << "ALL DSP TESTS PASSED.\n";
+    return 0;
+}
