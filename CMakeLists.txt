@@ -9,6 +9,8 @@ add_executable(SplitAmpEQ WIN32
     src/dsp_engine.cpp
     src/audio_engine.cpp
     src/presets.cpp
+    src/bt_receiver.cpp
+    src/app.rc
 )
 
 target_include_directories(SplitAmpEQ PRIVATE src)
@@ -27,15 +29,18 @@ target_link_libraries(SplitAmpEQ PRIVATE
     comctl32
     comdlg32
     gdi32
+    gdiplus
     user32
     shell32
     dwmapi
+    windowsapp
 )
 
-# Standalone DSP verification test (console)
+# Standalone DSP & APO verification test (console)
 add_executable(dsp_test
     tests/dsp_test.cpp
     src/dsp_engine.cpp
+    src/presets.cpp
 )
 target_include_directories(dsp_test PRIVATE src)
 target_compile_definitions(dsp_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)

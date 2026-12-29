@@ -26,9 +26,11 @@ bool loadStateFromIni(const std::wstring& path, SavedState& state);
 bool isRunOnStartupEnabled();
 bool setRunOnStartup(bool enable, const std::wstring& exePath);
 
-// Generate Equalizer APO compatible filter config text (works system-wide on USB speakers!)
-std::wstring buildEqualizerApoConfig(const dsp::DspParams& params);
-bool exportEqualizerApoFile(const std::wstring& path, const dsp::DspParams& params);
+// Generate Equalizer APO compatible filter config text (scoped strictly to target device!)
+std::wstring buildEqualizerApoConfig(const dsp::DspParams& params, const std::wstring& targetDeviceName = L"");
+std::wstring buildDefaultBypassApoConfig();
+bool exportEqualizerApoFile(const std::wstring& path, const dsp::DspParams& params, const std::wstring& targetDeviceName = L"");
+bool restoreDefaultEqualizerApoFile(const std::wstring& path);
 
 // Check if Equalizer APO is installed on Windows
 bool isEqualizerApoInstalled();

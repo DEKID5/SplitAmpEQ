@@ -1,6 +1,10 @@
 #include "audio_engine.h"
+#include "bt_receiver.h"
+#include "console_ui.h"
 #include "dsp_engine.h"
 #include "presets.h"
+#include "resource.h"
+#include "splash.h"
 
 #include <windows.h>
 #include <commctrl.h>
@@ -19,96 +23,111 @@
 
 namespace {
 
-constexpr COLORREF kColBg = RGB(22, 25, 34);
-constexpr COLORREF kColCard = RGB(31, 36, 48);
-constexpr COLORREF kColBorder = RGB(52, 60, 78);
-constexpr COLORREF kColText = RGB(232, 237, 245);
-constexpr COLORREF kColMuted = RGB(148, 160, 180);
-constexpr COLORREF kColLeft = RGB(255, 140, 59);   // Amber/Orange for Left
-constexpr COLORREF kColRight = RGB(59, 200, 255);  // Cyan for Right
-constexpr COLORREF kColGreen = RGB(47, 211, 138);
-constexpr COLORREF kColRed = RGB(255, 77, 90);
+constexpr int kWinW = 1200;
+constexpr int kWinH = 668;
 
 constexpr UINT_PTR kTimerIdMeters = 1;
 constexpr UINT_PTR kTimerIdApoSync = 2;
 constexpr UINT WM_TRAYICON = WM_APP + 101;
+constexpr UINT WM_BT_STATUS = WM_APP + 102;
 constexpr UINT kTrayIconId = 1;
 
-enum ControlId : int {
-    ID_BTN_START = 1001,
-    ID_CHK_BYPASS,
-    ID_BTN_EXPORT_APO,
-    ID_CMB_INPUT,
-    ID_CMB_OUTPUT,
-    ID_BTN_REFRESH,
-    ID_CMB_TEST_SIGNAL,
-    ID_BTN_PRESET_SPLIT,
-    ID_BTN_PRESET_SWAP,
-    ID_BTN_PRESET_RICH,
-    ID_BTN_PRESET_FLAT,
+enum MenuId : int {
+    // File
+    IDM_FILE_SAVE = 2001,
+    IDM_FILE_LOAD,
+    IDM_FILE_EXPORT_APO,
+    IDM_FILE_AUTOSTART,
+    IDM_FILE_HIDE_TRAY,
+    IDM_FILE_EXIT,
 
-    // Tray menu commands
-    ID_TRAY_OPEN = 1600,
-    ID_TRAY_START_STOP,
-    ID_TRAY_BYPASS,
-    ID_TRAY_EXIT,
+    // Edit
+    IDM_EDIT_BYPASS = 2100,
+    IDM_EDIT_LIMITER,
+    IDM_EDIT_SURROUND,
+    IDM_EDIT_LINK_EQ,
+    IDM_EDIT_RESET_EQ,
+    IDM_EDIT_LEFT_EQ,
+    IDM_EDIT_RIGHT_EQ,
 
-    // Left channel controls
-    ID_CMB_L_ROUTE = 1100,
-    ID_CMB_L_ROLE,
-    ID_SLD_L_LOW,
-    ID_SLD_L_HIGH,
-    ID_SLD_L_GAIN,
-    ID_CHK_L_MUTE,
-    ID_CHK_L_PHASE,
+    // View
+    IDM_VIEW_REFRESH_DEV = 2200,
+    IDM_VIEW_LIVE_APO,
 
-    // Right channel controls
-    ID_CMB_R_ROUTE = 1200,
-    ID_CMB_R_ROLE,
-    ID_SLD_R_LOW,
-    ID_SLD_R_HIGH,
-    ID_SLD_R_GAIN,
-    ID_CHK_R_MUTE,
-    ID_CHK_R_PHASE,
+    // Presets
+    IDM_PRESET_SPLIT = 2300,
+    IDM_PRESET_SWAP,
+    IDM_PRESET_RICH,
+    IDM_PRESET_FLAT,
 
-    // EQ controls
-    ID_BTN_EQ_LEFT = 1300,
-    ID_BTN_EQ_RIGHT,
-    ID_CHK_LINK_EQ,
-    ID_BTN_EQ_RESET,
-    ID_SLD_EQ_BASE = 1310, // 10 sliders: 1310..1319
+    // Devices
+    IDM_DEV_START_STOP = 2400,
+    IDM_DEV_BT_CONNECT,
+    IDM_DEV_BT_SETTINGS,
+    IDM_DEV_BT_SCAN,
+    IDM_DEV_TONE_OFF = 2420,
+    IDM_DEV_TONE_SPLIT,
+    IDM_DEV_TONE_PINK,
+    IDM_DEV_TONE_SWEEP,
+    IDM_DEV_OUT_BASE = 2500, // up to 32 output devices
+    IDM_DEV_IN_BASE = 2600,  // up to 32 input devices
+    IDM_DEV_BT_BASE = 2700,  // up to 32 paired BT devices
 
-    // Master Amp controls
-    ID_SLD_MASTER_PREAMP = 1400,
-    ID_SLD_BASS_BOOST,
-    ID_CHK_LIMITER,
-    ID_BTN_SAVE_INI,
-    ID_BTN_LOAD_INI,
+    // Help
+    IDM_HELP_ABOUT = 2800,
+};
 
-    // 3D Surround Sound controls
-    ID_CHK_SURROUND = 1500,
-    ID_SLD_SURROUND_WIDTH,
-    ID_SLD_SURROUND_DEPTH,
-    ID_CHK_AUTOSTART,
-    ID_CHK_LIVE_APO,
+enum class ControlKind {
+    Knob,
+    Fader,
+    Button
+};
+
+enum class DragId : int {
+    None = 0,
+    // CH 1 LEFT / SUB role selector + knobs
+    L_RoleFull, L_RoleBass, L_RoleMid, L_RoleTreb,
+    L_Gain, L_Limit, L_Low90, L_Mid150, L_Sub65, L_Send, L_Route,
+    L_Fader, L_On, L_Pfl,
+    // CH 2 RIGHT / SAT role selector + knobs
+    R_RoleFull, R_RoleBass, R_RoleMid, R_RoleTreb,
+    R_Gain, R_Limit, R_High, R_Mid, R_Low, R_Send, R_Route,
+    R_Fader, R_On, R_Pfl,
+    // Separate EQ channel tabs + 10-band EQ faders
+    Tab_EqLeft, Tab_EqRight,
+    Eq0, Eq1, Eq2, Eq3, Eq4, Eq5, Eq6, Eq7, Eq8, Eq9,
+    // Right Blue Master FX & BT panel
+    SurWidth, SurDepth, SurToggle, BtButton, MasterFader
+};
+
+struct HitZone {
+    DragId id = DragId::None;
+    ControlKind kind = ControlKind::Knob;
+    RECT rect{};
+    double minVal = 0.0;
+    double maxVal = 1.0;
+    double defaultVal = 0.5;
 };
 
 struct AppState {
     dsp::DspEngine dsp;
     audio::AudioEngine engine{dsp};
+    bt::BluetoothReceiver btReceiver;
     dsp::DspParams params = dsp::DspParams::MakeSplitBassTreble();
 
     std::vector<audio::AudioDeviceInfo> inputDevices;
     std::vector<audio::AudioDeviceInfo> outputDevices;
+    std::vector<bt::BtDeviceInfo> btDevices;
+    int selectedInputIdx = 0;
+    int selectedOutputIdx = 0;
+    int selectedBtIdx = 0;
 
-    int activeEqChannel = 0; // 0 = Left, 1 = Right
-    bool syncingUi = false;
+    int activeEqChannel = 0; // 0 = CH 1 LEFT / SUB, 1 = CH 2 RIGHT / SAT
+    bool liveApoSync = true;
     bool hiddenToTray = false;
     bool reallyExit = false;
     bool trayTipShown = false;
     bool startInBackground = false;
-    bool liveApoSync = false;
-    NOTIFYICONDATAW nid{};
 
     float meterPeakL = 0.0f;
     float meterPeakR = 0.0f;
@@ -117,53 +136,17 @@ struct AppState {
     int clipHoldL = 0;
     int clipHoldR = 0;
 
-    HFONT fontTitle = nullptr;
-    HFONT fontHeader = nullptr;
-    HFONT fontUi = nullptr;
-    HFONT fontSmall = nullptr;
-    HBRUSH brushBg = nullptr;
-    HBRUSH brushCard = nullptr;
+    std::wstring statusMsg = L"Ready";
+    std::vector<HitZone> zones;
+
+    DragId activeDrag = DragId::None;
+    int dragStartY = 0;
+    double dragStartVal = 0.0;
 
     HWND hWnd = nullptr;
-    HWND hBtnStart = nullptr;
-    HWND hChkBypass = nullptr;
-    HWND hCmbInput = nullptr;
-    HWND hCmbOutput = nullptr;
-    HWND hCmbTest = nullptr;
-    HWND hLblStatus = nullptr;
-
-    // Left controls
-    HWND hCmbLRoute = nullptr, hCmbLRole = nullptr;
-    HWND hSldLLow = nullptr, hSldLHigh = nullptr, hSldLGain = nullptr;
-    HWND hLblLLow = nullptr, hLblLHigh = nullptr, hLblLGain = nullptr;
-    HWND hChkLMute = nullptr, hChkLPhase = nullptr;
-
-    // Right controls
-    HWND hCmbRRoute = nullptr, hCmbRRole = nullptr;
-    HWND hSldRLow = nullptr, hSldRHigh = nullptr, hSldRGain = nullptr;
-    HWND hLblRLow = nullptr, hLblRHigh = nullptr, hLblRGain = nullptr;
-    HWND hChkRMute = nullptr, hChkRPhase = nullptr;
-
-    // EQ controls
-    HWND hBtnEqLeft = nullptr, hBtnEqRight = nullptr;
-    HWND hChkLinkEq = nullptr;
-    HWND hSldEq[dsp::kNumEqBands]{};
-    HWND hLblEqVal[dsp::kNumEqBands]{};
-
-    // Master Amp controls
-    HWND hSldMaster = nullptr, hSldBass = nullptr;
-    HWND hLblMaster = nullptr, hLblBass = nullptr;
-    HWND hChkLimiter = nullptr;
-
-    // 3D Surround Sound controls
-    HWND hChkSurround = nullptr;
-    HWND hSldSurroundWidth = nullptr, hSldSurroundDepth = nullptr;
-    HWND hLblSurroundWidth = nullptr, hLblSurroundDepth = nullptr;
-    HWND hChkAutoStart = nullptr;
-    HWND hChkLiveApo = nullptr;
-
-    RECT graphRect{ 20, 134, 880, 314 };
-    RECT meterRect{ 894, 134, 1054, 314 };
+    HMENU hMenu = nullptr;
+    NOTIFYICONDATAW nid{};
+    ULONG_PTR gdiplusToken = 0;
 };
 
 AppState* g_app = nullptr;
@@ -174,232 +157,179 @@ std::wstring getExePath() {
     return path;
 }
 
-std::wstring getExeDirIniPath() {
-    return presets::getDeviceConfigPath();
+std::wstring extractEndpointGuid(const std::wstring& deviceId) {
+    size_t lastDot = deviceId.rfind(L".{");
+    if (lastDot != std::wstring::npos) {
+        return deviceId.substr(lastDot + 1);
+    }
+    return deviceId;
+}
+
+std::wstring selectedOutputGuid(const AppState& app) {
+    if (app.selectedOutputIdx >= 0 && app.selectedOutputIdx < static_cast<int>(app.outputDevices.size())) {
+        return extractEndpointGuid(app.outputDevices[app.selectedOutputIdx].id);
+    }
+    return L"";
+}
+
+std::wstring selectedOutputName(const AppState& app) {
+    if (app.selectedOutputIdx >= 0 && app.selectedOutputIdx < static_cast<int>(app.outputDevices.size())) {
+        return app.outputDevices[app.selectedOutputIdx].name;
+    }
+    return L"";
 }
 
 void saveCurrentState(const AppState& app) {
     presets::SavedState st;
     st.dsp = app.params;
     st.liveApoSync = app.liveApoSync;
-    int inIdx = static_cast<int>(SendMessageW(app.hCmbInput, CB_GETCURSEL, 0, 0));
-    int outIdx = static_cast<int>(SendMessageW(app.hCmbOutput, CB_GETCURSEL, 0, 0));
-    if (inIdx >= 0 && inIdx < static_cast<int>(app.inputDevices.size())) {
-        st.inputDeviceId = app.inputDevices[inIdx].id;
+    if (app.selectedInputIdx >= 0 && app.selectedInputIdx < static_cast<int>(app.inputDevices.size())) {
+        st.inputDeviceId = app.inputDevices[app.selectedInputIdx].id;
     }
-    if (outIdx >= 0 && outIdx < static_cast<int>(app.outputDevices.size())) {
-        st.outputDeviceId = app.outputDevices[outIdx].id;
+    if (app.selectedOutputIdx >= 0 && app.selectedOutputIdx < static_cast<int>(app.outputDevices.size())) {
+        st.outputDeviceId = app.outputDevices[app.selectedOutputIdx].id;
     }
-    presets::saveStateToIni(getExeDirIniPath(), st);
+    presets::saveStateToIni(presets::getDeviceConfigPath(), st);
 }
 
 void writeLiveApoConfigNow(AppState& app) {
     if (!app.liveApoSync || !presets::isEqualizerApoInstalled()) return;
     std::wstring path = presets::defaultEqualizerApoConfigPath() + L"\\config.txt";
-    if (presets::exportEqualizerApoFile(path, app.params)) {
-        SetWindowTextW(app.hLblStatus, L"Live APO Synced");
+    if (presets::exportEqualizerApoFile(path, app.params, selectedOutputGuid(app))) {
+        app.statusMsg = L"Live APO Synced";
     }
+}
+
+void restoreDefaultApo() {
+    if (!presets::isEqualizerApoInstalled()) return;
+    presets::restoreDefaultEqualizerApoFile(presets::defaultEqualizerApoConfigPath() + L"\\config.txt");
 }
 
 void scheduleLiveApoSync(AppState& app) {
     if (!app.liveApoSync || !app.hWnd || !presets::isEqualizerApoInstalled()) return;
-    // Debounce writes (45 ms) so slider drags feel instant and apply system-wide immediately
     SetTimer(app.hWnd, kTimerIdApoSync, 45, nullptr);
-}
-
-void applySavedDevices(AppState& app, const std::wstring& inId, const std::wstring& outId) {
-    if (!inId.empty()) {
-        for (size_t i = 0; i < app.inputDevices.size(); ++i) {
-            if (app.inputDevices[i].id == inId) {
-                SendMessageW(app.hCmbInput, CB_SETCURSEL, static_cast<WPARAM>(i), 0);
-                break;
-            }
-        }
-    }
-    if (!outId.empty()) {
-        for (size_t i = 0; i < app.outputDevices.size(); ++i) {
-            if (app.outputDevices[i].id == outId) {
-                SendMessageW(app.hCmbOutput, CB_SETCURSEL, static_cast<WPARAM>(i), 0);
-                break;
-            }
-        }
-    }
-}
-
-std::wstring formatDb(double db) {
-    wchar_t buf[32]{};
-    swprintf_s(buf, L"%+.1f dB", db);
-    return buf;
-}
-
-std::wstring formatHz(double hz) {
-    wchar_t buf[32]{};
-    if (hz >= 1000.0) {
-        swprintf_s(buf, L"%.2f kHz", hz / 1000.0);
-    } else {
-        swprintf_s(buf, L"%.0f Hz", hz);
-    }
-    return buf;
-}
-
-void setDarkTitleBar(HWND hwnd) {
-    BOOL dark = TRUE;
-    // DWMWA_USE_IMMERSIVE_DARK_MODE = 20 on Windows 10 2004+ / Windows 11
-    DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark));
-}
-
-HWND makeLabel(HWND parent, const wchar_t* text, int x, int y, int w, int h, HFONT font, DWORD extraStyle = 0) {
-    HWND hw = CreateWindowExW(0, L"STATIC", text, WS_CHILD | WS_VISIBLE | extraStyle, x, y, w, h, parent, nullptr, nullptr, nullptr);
-    SendMessageW(hw, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-    return hw;
-}
-
-HWND makeButton(HWND parent, const wchar_t* text, int id, int x, int y, int w, int h, HFONT font) {
-    HWND hw = CreateWindowExW(0, L"BUTTON", text, WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, x, y, w, h, parent, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr, nullptr);
-    SendMessageW(hw, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-    return hw;
-}
-
-HWND makeCheck(HWND parent, const wchar_t* text, int id, int x, int y, int w, int h, HFONT font) {
-    HWND hw = CreateWindowExW(0, L"BUTTON", text, WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, x, y, w, h, parent, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr, nullptr);
-    SendMessageW(hw, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-    return hw;
-}
-
-HWND makeCombo(HWND parent, int id, int x, int y, int w, int h, HFONT font) {
-    HWND hw = CreateWindowExW(0, L"COMBOBOX", nullptr, WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL, x, y, w, h, parent, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr, nullptr);
-    SendMessageW(hw, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-    return hw;
-}
-
-HWND makeSlider(HWND parent, int id, int x, int y, int w, int h, int minVal, int maxVal, bool vertical = false) {
-    DWORD style = WS_CHILD | WS_VISIBLE | TBS_NOTICKS | (vertical ? TBS_VERT : TBS_HORZ);
-    HWND hw = CreateWindowExW(0, TRACKBAR_CLASSW, nullptr, style, x, y, w, h, parent, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr, nullptr);
-    SendMessageW(hw, TBM_SETRANGE, TRUE, MAKELONG(minVal, maxVal));
-    return hw;
 }
 
 void populateDevices(AppState& app) {
     app.inputDevices = audio::AudioEngine::enumerateInputDevices();
     app.outputDevices = audio::AudioEngine::enumerateOutputDevices();
-
-    SendMessageW(app.hCmbInput, CB_RESETCONTENT, 0, 0);
-    for (const auto& d : app.inputDevices) {
-        SendMessageW(app.hCmbInput, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(d.name.c_str()));
-    }
-    if (!app.inputDevices.empty()) {
-        SendMessageW(app.hCmbInput, CB_SETCURSEL, 0, 0);
-    }
-
-    SendMessageW(app.hCmbOutput, CB_RESETCONTENT, 0, 0);
-    int preferredOut = 0;
-    for (size_t i = 0; i < app.outputDevices.size(); ++i) {
-        const auto& d = app.outputDevices[i];
-        SendMessageW(app.hCmbOutput, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(d.name.c_str()));
-        std::wstring lower = d.name;
-        std::transform(lower.begin(), lower.end(), lower.begin(), ::towlower);
-        if (lower.find(L"usb") != std::wstring::npos || lower.find(L"headphone") != std::wstring::npos) {
-            preferredOut = static_cast<int>(i);
+    if (app.selectedInputIdx >= static_cast<int>(app.inputDevices.size())) app.selectedInputIdx = 0;
+    if (app.selectedOutputIdx >= static_cast<int>(app.outputDevices.size())) {
+        app.selectedOutputIdx = 0;
+        for (size_t i = 0; i < app.outputDevices.size(); ++i) {
+            std::wstring lower = app.outputDevices[i].name;
+            std::transform(lower.begin(), lower.end(), lower.begin(), ::towlower);
+            if (lower.find(L"usb") != std::wstring::npos || lower.find(L"headphone") != std::wstring::npos) {
+                app.selectedOutputIdx = static_cast<int>(i);
+                break;
+            }
         }
     }
-    if (!app.outputDevices.empty()) {
-        SendMessageW(app.hCmbOutput, CB_SETCURSEL, preferredOut, 0);
+}
+
+void applySavedDevices(AppState& app, const std::wstring& inId, const std::wstring& outId) {
+    if (!inId.empty()) {
+        for (size_t i = 0; i < app.inputDevices.size(); ++i) {
+            if (app.inputDevices[i].id == inId) { app.selectedInputIdx = static_cast<int>(i); break; }
+        }
+    }
+    if (!outId.empty()) {
+        for (size_t i = 0; i < app.outputDevices.size(); ++i) {
+            if (app.outputDevices[i].id == outId) { app.selectedOutputIdx = static_cast<int>(i); break; }
+        }
     }
 }
 
-void updateEqSlidersFromParams(AppState& app) {
-    const auto& cfg = (app.activeEqChannel == 0) ? app.params.left : app.params.right;
-    for (int i = 0; i < dsp::kNumEqBands; ++i) {
-        // Vertical slider has min at top, max at bottom -> invert so +12 dB is UP
-        int pos = static_cast<int>(std::round((12.0 - cfg.eqGainDb[i]) * 10.0));
-        pos = std::clamp(pos, 0, 240);
-        SendMessageW(app.hSldEq[i], TBM_SETPOS, TRUE, pos);
-        SetWindowTextW(app.hLblEqVal[i], formatDb(cfg.eqGainDb[i]).c_str());
-    }
-    SetWindowTextW(app.hBtnEqLeft, app.activeEqChannel == 0 ? L"[• LEFT EQ]" : L"LEFT EQ");
-    SetWindowTextW(app.hBtnEqRight, app.activeEqChannel == 1 ? L"[• RIGHT EQ]" : L"RIGHT EQ");
+void populateBtDevices(AppState& app) {
+    app.btDevices = app.btReceiver.scanDevices();
+    if (app.selectedBtIdx >= static_cast<int>(app.btDevices.size())) app.selectedBtIdx = 0;
 }
 
-void updateControlEnableStates(AppState& app) {
-    auto updateRole = [](dsp::ChannelRole role, HWND sldLow, HWND sldHigh, HWND lblLow, HWND lblHigh) {
-        bool enLow = (role != dsp::ChannelRole::FullRange);
-        bool enHigh = (role == dsp::ChannelRole::MidBandPass);
-        EnableWindow(sldLow, enLow);
-        EnableWindow(lblLow, enLow);
-        EnableWindow(sldHigh, enHigh);
-        EnableWindow(lblHigh, enHigh);
-    };
-    updateRole(app.params.left.role, app.hSldLLow, app.hSldLHigh, app.hLblLLow, app.hLblLHigh);
-    updateRole(app.params.right.role, app.hSldRLow, app.hSldRHigh, app.hLblRLow, app.hLblRHigh);
+void buildMenuBar(AppState& app) {
+    HMENU bar = CreateMenu();
 
-    bool surEn = app.params.surroundEnabled;
-    EnableWindow(app.hSldSurroundWidth, surEn);
-    EnableWindow(app.hLblSurroundWidth, surEn);
-    EnableWindow(app.hSldSurroundDepth, surEn);
-    EnableWindow(app.hLblSurroundDepth, surEn);
-}
+    HMENU mFile = CreatePopupMenu();
+    AppendMenuW(mFile, MF_STRING, IDM_FILE_SAVE, L"Save All Settings\tCtrl+S");
+    AppendMenuW(mFile, MF_STRING, IDM_FILE_LOAD, L"Reload Saved Settings");
+    AppendMenuW(mFile, MF_STRING, IDM_FILE_EXPORT_APO, L"Export Equalizer APO Config...");
+    AppendMenuW(mFile, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(mFile, MF_STRING | (presets::isRunOnStartupEnabled() ? MF_CHECKED : 0), IDM_FILE_AUTOSTART, L"Start with Windows (Background)");
+    AppendMenuW(mFile, MF_STRING, IDM_FILE_HIDE_TRAY, L"Minimize to System Tray");
+    AppendMenuW(mFile, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(mFile, MF_STRING, IDM_FILE_EXIT, L"Exit (Restore Default Audio)");
+    AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(mFile), L"File");
 
-void syncUiFromParams(AppState& app) {
-    app.syncingUi = true;
+    HMENU mEdit = CreatePopupMenu();
+    AppendMenuW(mEdit, MF_STRING | (app.params.bypass ? MF_CHECKED : 0), IDM_EDIT_BYPASS, L"Bypass All EQ / Crossover");
+    AppendMenuW(mEdit, MF_STRING | (app.params.limiterEnabled ? MF_CHECKED : 0), IDM_EDIT_LIMITER, L"Soft Limiter (-0.5 dBFS)");
+    AppendMenuW(mEdit, MF_STRING | (app.params.surroundEnabled ? MF_CHECKED : 0), IDM_EDIT_SURROUND, L"3D Surround Sound");
+    AppendMenuW(mEdit, MF_STRING | (app.params.linkEq ? MF_CHECKED : 0), IDM_EDIT_LINK_EQ, L"Link Left / Right EQ");
+    AppendMenuW(mEdit, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(mEdit, MF_STRING | (app.activeEqChannel == 0 ? MF_CHECKED : 0), IDM_EDIT_LEFT_EQ, L"Edit CH 1 (LEFT / SUB) EQ");
+    AppendMenuW(mEdit, MF_STRING | (app.activeEqChannel == 1 ? MF_CHECKED : 0), IDM_EDIT_RIGHT_EQ, L"Edit CH 2 (RIGHT / SAT) EQ");
+    AppendMenuW(mEdit, MF_STRING, IDM_EDIT_RESET_EQ, L"Reset 10-Band EQ Flat");
+    AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(mEdit), L"Edit");
 
-    Button_SetCheck(app.hChkBypass, app.params.bypass ? BST_CHECKED : BST_UNCHECKED);
-    Button_SetCheck(app.hChkLinkEq, app.params.linkEq ? BST_CHECKED : BST_UNCHECKED);
-    Button_SetCheck(app.hChkLimiter, app.params.limiterEnabled ? BST_CHECKED : BST_UNCHECKED);
-    Button_SetCheck(app.hChkSurround, app.params.surroundEnabled ? BST_CHECKED : BST_UNCHECKED);
+    HMENU mView = CreatePopupMenu();
+    AppendMenuW(mView, MF_STRING | (app.liveApoSync ? MF_CHECKED : 0), IDM_VIEW_LIVE_APO, L"Live APO Sync (System-Wide)");
+    AppendMenuW(mView, MF_STRING, IDM_VIEW_REFRESH_DEV, L"Refresh Audio & Bluetooth Devices");
+    AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(mView), L"View");
 
-    // Left
-    SendMessageW(app.hCmbLRoute, CB_SETCURSEL, static_cast<int>(app.params.left.route), 0);
-    SendMessageW(app.hCmbLRole, CB_SETCURSEL, static_cast<int>(app.params.left.role), 0);
-    SendMessageW(app.hSldLLow, TBM_SETPOS, TRUE, static_cast<int>(std::clamp(app.params.left.crossoverLowHz, 40.0, 6000.0)));
-    SendMessageW(app.hSldLHigh, TBM_SETPOS, TRUE, static_cast<int>(std::clamp(app.params.left.crossoverHighHz, 200.0, 12000.0)));
-    SendMessageW(app.hSldLGain, TBM_SETPOS, TRUE, static_cast<int>(std::round((app.params.left.gainDb + 18.0) * 10.0)));
-    Button_SetCheck(app.hChkLMute, app.params.left.muted ? BST_CHECKED : BST_UNCHECKED);
-    Button_SetCheck(app.hChkLPhase, app.params.left.invertPhase ? BST_CHECKED : BST_UNCHECKED);
+    HMENU mPresets = CreatePopupMenu();
+    AppendMenuW(mPresets, MF_STRING, IDM_PRESET_SPLIT, L"L: Bass / R: Treble (Split 150 Hz)");
+    AppendMenuW(mPresets, MF_STRING, IDM_PRESET_SWAP, L"L: Treble / R: Bass (Swapped)");
+    AppendMenuW(mPresets, MF_STRING, IDM_PRESET_RICH, L"Rich USB Stereo (+ 3D Surround)");
+    AppendMenuW(mPresets, MF_STRING, IDM_PRESET_FLAT, L"Flat Neutral");
+    AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(mPresets), L"Presets");
 
-    SetWindowTextW(app.hLblLLow, (L"Cutoff/Low: " + formatHz(app.params.left.crossoverLowHz)).c_str());
-    SetWindowTextW(app.hLblLHigh, (L"Mid High: " + formatHz(app.params.left.crossoverHighHz)).c_str());
-    SetWindowTextW(app.hLblLGain, (L"Ch Gain: " + formatDb(app.params.left.gainDb)).c_str());
+    HMENU mDev = CreatePopupMenu();
+    AppendMenuW(mDev, MF_STRING, IDM_DEV_START_STOP, app.engine.isRunning() ? L"Stop Live WASAPI Engine" : L"Start Live WASAPI Engine");
+    AppendMenuW(mDev, MF_SEPARATOR, 0, nullptr);
 
-    // Right
-    SendMessageW(app.hCmbRRoute, CB_SETCURSEL, static_cast<int>(app.params.right.route), 0);
-    SendMessageW(app.hCmbRRole, CB_SETCURSEL, static_cast<int>(app.params.right.role), 0);
-    SendMessageW(app.hSldRLow, TBM_SETPOS, TRUE, static_cast<int>(std::clamp(app.params.right.crossoverLowHz, 40.0, 6000.0)));
-    SendMessageW(app.hSldRHigh, TBM_SETPOS, TRUE, static_cast<int>(std::clamp(app.params.right.crossoverHighHz, 200.0, 12000.0)));
-    SendMessageW(app.hSldRGain, TBM_SETPOS, TRUE, static_cast<int>(std::round((app.params.right.gainDb + 18.0) * 10.0)));
-    Button_SetCheck(app.hChkRMute, app.params.right.muted ? BST_CHECKED : BST_UNCHECKED);
-    Button_SetCheck(app.hChkRPhase, app.params.right.invertPhase ? BST_CHECKED : BST_UNCHECKED);
-
-    SetWindowTextW(app.hLblRLow, (L"Cutoff/Low: " + formatHz(app.params.right.crossoverLowHz)).c_str());
-    SetWindowTextW(app.hLblRHigh, (L"Mid High: " + formatHz(app.params.right.crossoverHighHz)).c_str());
-    SetWindowTextW(app.hLblRGain, (L"Ch Gain: " + formatDb(app.params.right.gainDb)).c_str());
-
-    // Master Amp
-    SendMessageW(app.hSldMaster, TBM_SETPOS, TRUE, static_cast<int>(std::round((app.params.masterPreampDb + 12.0) * 10.0)));
-    SendMessageW(app.hSldBass, TBM_SETPOS, TRUE, static_cast<int>(std::round(app.params.bassBoostDb * 10.0)));
-    SetWindowTextW(app.hLblMaster, (L"Preamp / Amp: " + formatDb(app.params.masterPreampDb)).c_str());
-    SetWindowTextW(app.hLblBass, (L"Bass Boost (90 Hz): " + formatDb(app.params.bassBoostDb)).c_str());
-
-    // 3D Surround
-    int wPct = static_cast<int>(std::round(std::clamp(app.params.surroundWidth, 0.0, 1.0) * 100.0));
-    int dPct = static_cast<int>(std::round(std::clamp(app.params.surroundDepth, 0.0, 1.0) * 100.0));
-    SendMessageW(app.hSldSurroundWidth, TBM_SETPOS, TRUE, wPct);
-    SendMessageW(app.hSldSurroundDepth, TBM_SETPOS, TRUE, dPct);
-    wchar_t sbuf[64]{};
-    swprintf_s(sbuf, L"Stereo Width: %d%%", wPct);
-    SetWindowTextW(app.hLblSurroundWidth, sbuf);
-    swprintf_s(sbuf, L"3D Room Depth: %d%%", dPct);
-    SetWindowTextW(app.hLblSurroundDepth, sbuf);
-
-    updateEqSlidersFromParams(app);
-    updateControlEnableStates(app);
-
-    app.syncingUi = false;
-    app.dsp.setParams(app.params);
-    InvalidateRect(app.hWnd, &app.graphRect, FALSE);
-    UpdateWindow(app.hWnd);
-    if (!app.syncingUi) {
-        scheduleLiveApoSync(app);
+    HMENU mOut = CreatePopupMenu();
+    for (size_t i = 0; i < app.outputDevices.size() && i < 32; ++i) {
+        UINT fl = MF_STRING | (static_cast<int>(i) == app.selectedOutputIdx ? MF_CHECKED : 0);
+        AppendMenuW(mOut, fl, IDM_DEV_OUT_BASE + i, app.outputDevices[i].name.c_str());
     }
+    AppendMenuW(mDev, MF_POPUP, reinterpret_cast<UINT_PTR>(mOut), L"Output Speaker (Scoped APO)");
+
+    HMENU mIn = CreatePopupMenu();
+    for (size_t i = 0; i < app.inputDevices.size() && i < 32; ++i) {
+        UINT fl = MF_STRING | (static_cast<int>(i) == app.selectedInputIdx ? MF_CHECKED : 0);
+        AppendMenuW(mIn, fl, IDM_DEV_IN_BASE + i, app.inputDevices[i].name.c_str());
+    }
+    AppendMenuW(mDev, MF_POPUP, reinterpret_cast<UINT_PTR>(mIn), L"WASAPI Input Source");
+
+    HMENU mTone = CreatePopupMenu();
+    int curTone = static_cast<int>(app.engine.getTestSignal());
+    AppendMenuW(mTone, MF_STRING | (curTone == 0 ? MF_CHECKED : 0), IDM_DEV_TONE_OFF, L"Off (Use Live Input)");
+    AppendMenuW(mTone, MF_STRING | (curTone == 1 ? MF_CHECKED : 0), IDM_DEV_TONE_SPLIT, L"Bass + Treble Split");
+    AppendMenuW(mTone, MF_STRING | (curTone == 2 ? MF_CHECKED : 0), IDM_DEV_TONE_PINK, L"Pink Noise");
+    AppendMenuW(mTone, MF_STRING | (curTone == 3 ? MF_CHECKED : 0), IDM_DEV_TONE_SWEEP, L"Sine Sweep");
+    AppendMenuW(mDev, MF_POPUP, reinterpret_cast<UINT_PTR>(mTone), L"Test Tone");
+
+    AppendMenuW(mDev, MF_SEPARATOR, 0, nullptr);
+    HMENU mBt = CreatePopupMenu();
+    AppendMenuW(mBt, MF_STRING, IDM_DEV_BT_CONNECT, app.btReceiver.isConnected() ? L"Disconnect Phone" : L"Connect Selected Phone");
+    AppendMenuW(mBt, MF_STRING, IDM_DEV_BT_SCAN, L"Refresh Paired Phones");
+    AppendMenuW(mBt, MF_STRING, IDM_DEV_BT_SETTINGS, L"Pair New Phone (Windows Settings)...");
+    if (!app.btDevices.empty()) {
+        AppendMenuW(mBt, MF_SEPARATOR, 0, nullptr);
+        for (size_t i = 0; i < app.btDevices.size() && i < 32; ++i) {
+            UINT fl = MF_STRING | (static_cast<int>(i) == app.selectedBtIdx ? MF_CHECKED : 0);
+            AppendMenuW(mBt, fl, IDM_DEV_BT_BASE + i, app.btDevices[i].name.c_str());
+        }
+    }
+    AppendMenuW(mDev, MF_POPUP, reinterpret_cast<UINT_PTR>(mBt), L"Bluetooth Phone Receiver");
+    AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(mDev), L"Devices");
+
+    HMENU mHelp = CreatePopupMenu();
+    AppendMenuW(mHelp, MF_STRING, IDM_HELP_ABOUT, L"About SplitAmp EQ");
+    AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(mHelp), L"Help");
+
+    if (app.hMenu) DestroyMenu(app.hMenu);
+    app.hMenu = bar;
+    SetMenu(app.hWnd, app.hMenu);
 }
 
 void initTrayIcon(AppState& app) {
@@ -409,29 +339,23 @@ void initTrayIcon(AppState& app) {
     app.nid.uID = kTrayIconId;
     app.nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     app.nid.uCallbackMessage = WM_TRAYICON;
-    app.nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-    wcscpy_s(app.nid.szTip, L"SplitAmp EQ — Running");
+    app.nid.hIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APPICON));
+    if (!app.nid.hIcon) app.nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wcscpy_s(app.nid.szTip, L"SplitAmp EQ — Console");
     Shell_NotifyIconW(NIM_ADD, &app.nid);
-}
-
-void removeTrayIcon(AppState& app) {
-    Shell_NotifyIconW(NIM_DELETE, &app.nid);
 }
 
 void hideToTray(AppState& app) {
     if (app.hiddenToTray) return;
     app.hiddenToTray = true;
-    KillTimer(app.hWnd, kTimerIdMeters); // Stop UI redraw timer to minimize CPU in background
+    KillTimer(app.hWnd, kTimerIdMeters);
     ShowWindow(app.hWnd, SW_HIDE);
-
-    // Trim unused UI working-set pages so background RAM stays tiny
     SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
-
     if (!app.trayTipShown) {
         app.trayTipShown = true;
         app.nid.uFlags = NIF_INFO;
         wcscpy_s(app.nid.szInfoTitle, L"SplitAmp EQ");
-        wcscpy_s(app.nid.szInfo, L"Running in the background (low-resource mode). Right-click the tray icon to open or exit.");
+        wcscpy_s(app.nid.szInfo, L"Running silently in the background. Right-click the tray icon to open or exit.");
         app.nid.dwInfoFlags = NIIF_INFO;
         Shell_NotifyIconW(NIM_MODIFY, &app.nid);
     }
@@ -447,715 +371,891 @@ void restoreFromTray(AppState& app) {
 }
 
 void showTrayMenu(AppState& app) {
-    HMENU menu = CreatePopupMenu();
-    AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN, L"Open SplitAmp EQ");
-    AppendMenuW(menu, MF_STRING, ID_TRAY_START_STOP, app.engine.isRunning() ? L"Stop Audio Engine" : L"Start Audio Engine");
-    AppendMenuW(menu, MF_STRING | (app.params.bypass ? MF_CHECKED : MF_UNCHECKED), ID_TRAY_BYPASS, L"Bypass EQ");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, L"Exit SplitAmp EQ");
-
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, 9001, L"Open SplitAmp EQ Console");
+    AppendMenuW(m, MF_STRING | (app.params.bypass ? MF_CHECKED : 0), IDM_EDIT_BYPASS, L"Bypass EQ");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, IDM_FILE_EXIT, L"Exit (Restore Default Audio)");
     POINT pt{};
     GetCursorPos(&pt);
     SetForegroundWindow(app.hWnd);
-    TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, app.hWnd, nullptr);
-    DestroyMenu(menu);
+    UINT cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, app.hWnd, nullptr);
+    DestroyMenu(m);
+    if (cmd == 9001) restoreFromTray(app);
+    else if (cmd != 0) SendMessageW(app.hWnd, WM_COMMAND, cmd, 0);
 }
 
-void drawRoundCard(HDC hdc, RECT r, COLORREF fill, COLORREF border, int radius = 8) {
-    HBRUSH br = CreateSolidBrush(fill);
-    HPEN pen = CreatePen(PS_SOLID, 1, border);
-    HGDIOBJ oldBr = SelectObject(hdc, br);
-    HGDIOBJ oldPen = SelectObject(hdc, pen);
-    RoundRect(hdc, r.left, r.top, r.right, r.bottom, radius, radius);
-    SelectObject(hdc, oldBr);
-    SelectObject(hdc, oldPen);
-    DeleteObject(br);
-    DeleteObject(pen);
-}
-
-void drawFrequencyGraph(HDC hdc, AppState& app) {
-    RECT r = app.graphRect;
-    int w = r.right - r.left;
-    int h = r.bottom - r.top;
-
-    HDC memDC = CreateCompatibleDC(hdc);
-    HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
-    HGDIOBJ oldBmp = SelectObject(memDC, bmp);
-
-    RECT local{ 0, 0, w, h };
-    drawRoundCard(memDC, local, RGB(18, 21, 29), kColBorder, 8);
-
-    const int padL = 44, padR = 16, padT = 24, padB = 26;
-    const int plotW = w - padL - padR;
-    const int plotH = h - padT - padB;
-
-    SetBkMode(memDC, TRANSPARENT);
-    SelectObject(memDC, app.fontSmall);
-
-    // Horizontal dB grid lines (-24 to +24)
-    HPEN gridPen = CreatePen(PS_SOLID, 1, RGB(40, 46, 62));
-    HPEN zeroPen = CreatePen(PS_SOLID, 1, RGB(78, 90, 114));
-    SetTextColor(memDC, kColMuted);
-
-    for (int db = -24; db <= 24; db += 12) {
-        int y = padT + static_cast<int>((24.0 - db) / 48.0 * plotH);
-        SelectObject(memDC, db == 0 ? zeroPen : gridPen);
-        MoveToEx(memDC, padL, y, nullptr);
-        LineTo(memDC, padL + plotW, y);
-        wchar_t lbl[16]{};
-        swprintf_s(lbl, L"%+d", db);
-        RECT tr{ 4, y - 8, padL - 6, y + 8 };
-        DrawTextW(memDC, lbl, -1, &tr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-    }
-
-    // Vertical log frequency grid
-    const double gridFreqs[] = { 31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000 };
-    const wchar_t* gridLabels[] = { L"31", L"62", L"125", L"250", L"500", L"1k", L"2k", L"4k", L"8k", L"16k" };
-    const double minLog = std::log10(20.0);
-    const double maxLog = std::log10(20000.0);
-
-    for (int i = 0; i < 10; ++i) {
-        double t = (std::log10(gridFreqs[i]) - minLog) / (maxLog - minLog);
-        int x = padL + static_cast<int>(t * plotW);
-        SelectObject(memDC, gridPen);
-        MoveToEx(memDC, x, padT, nullptr);
-        LineTo(memDC, x, padT + plotH);
-        RECT tr{ x - 18, padT + plotH + 4, x + 18, padT + plotH + 22 };
-        DrawTextW(memDC, gridLabels[i], -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    }
-
-    DeleteObject(gridPen);
-    DeleteObject(zeroPen);
-
-    // Legend & active mode badges
-    RECT leg{ padL, 4, w - padR, 20 };
-    if (app.params.bypass) {
-        SetTextColor(memDC, kColRed);
-        DrawTextW(memDC, L"BYPASSED — FLAT 0 dB", -1, &leg, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    } else if (app.params.surroundEnabled) {
-        SetTextColor(memDC, RGB(196, 132, 255));
-        wchar_t sBadge[96]{};
-        swprintf_s(sBadge, L"LIVE RESPONSE  •  3D SURROUND ON (W:%d%% D:%d%%)",
-            static_cast<int>(std::round(app.params.surroundWidth * 100.0)),
-            static_cast<int>(std::round(app.params.surroundDepth * 100.0)));
-        DrawTextW(memDC, sBadge, -1, &leg, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    } else {
-        SetTextColor(memDC, kColMuted);
-        DrawTextW(memDC, L"LIVE RESPONSE (20 Hz – 20 kHz)", -1, &leg, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    }
-
-    SetTextColor(memDC, kColLeft);
-    RECT legL{ w - 210, 4, w - 115, 20 };
-    DrawTextW(memDC, L"● LEFT CH", -1, &legL, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-
-    SetTextColor(memDC, kColRight);
-    RECT legR{ w - 110, 4, w - 14, 20 };
-    DrawTextW(memDC, L"● RIGHT CH", -1, &legR, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-
-    // Compute and plot both curves
-    constexpr size_t kNumPts = 180;
-    std::vector<double> freqs(kNumPts), dbL(kNumPts), dbR(kNumPts);
-    for (size_t i = 0; i < kNumPts; ++i) {
-        double t = static_cast<double>(i) / static_cast<double>(kNumPts - 1);
-        freqs[i] = std::pow(10.0, minLog + t * (maxLog - minLog));
-    }
-    app.dsp.computeFrequencyResponse(0, freqs.data(), dbL.data(), kNumPts);
-    app.dsp.computeFrequencyResponse(1, freqs.data(), dbR.data(), kNumPts);
-
-    auto plotCurve = [&](const std::vector<double>& dbVals, COLORREF col) {
-        HPEN pen = CreatePen(PS_SOLID, 2, col);
-        HGDIOBJ oldPen = SelectObject(memDC, pen);
-        for (size_t i = 0; i < kNumPts; ++i) {
-            double t = static_cast<double>(i) / static_cast<double>(kNumPts - 1);
-            int x = padL + static_cast<int>(t * plotW);
-            double clampedDb = std::clamp(dbVals[i], -24.0, 24.0);
-            int y = padT + static_cast<int>((24.0 - clampedDb) / 48.0 * plotH);
-            if (i == 0) MoveToEx(memDC, x, y, nullptr);
-            else LineTo(memDC, x, y);
-        }
-        SelectObject(memDC, oldPen);
-        DeleteObject(pen);
-    };
-
-    plotCurve(dbL, kColLeft);
-    plotCurve(dbR, kColRight);
-
-    BitBlt(hdc, r.left, r.top, w, h, memDC, 0, 0, SRCCOPY);
-    SelectObject(memDC, oldBmp);
-    DeleteObject(bmp);
-    DeleteDC(memDC);
-}
-
-void drawMeters(HDC hdc, AppState& app) {
-    RECT r = app.meterRect;
-    int w = r.right - r.left;
-    int h = r.bottom - r.top;
-
-    HDC memDC = CreateCompatibleDC(hdc);
-    HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
-    HGDIOBJ oldBmp = SelectObject(memDC, bmp);
-
-    RECT local{ 0, 0, w, h };
-    drawRoundCard(memDC, local, RGB(18, 21, 29), kColBorder, 8);
-
-    SetBkMode(memDC, TRANSPARENT);
-    SelectObject(memDC, app.fontSmall);
-    SetTextColor(memDC, kColMuted);
-    RECT titleR{ 0, 5, w, 22 };
-    DrawTextW(memDC, L"OUTPUT METERS", -1, &titleR, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-
-    auto drawBar = [&](int x, int bw, float peak, float rms, COLORREF baseCol, const wchar_t* label, bool clipped) {
-        const int top = 30;
-        const int bot = h - 26;
-        const int barH = bot - top;
-
-        // Track
-        RECT bg{ x, top, x + bw, bot };
-        HBRUSH trBr = CreateSolidBrush(RGB(34, 40, 54));
-        FillRect(memDC, &bg, trBr);
-        DeleteObject(trBr);
-
-        // RMS fill
-        float clampedRms = std::clamp(rms, 0.0f, 1.0f);
-        int fillH = static_cast<int>(clampedRms * barH);
-        if (fillH > 0) {
-            RECT fR{ x + 2, bot - fillH, x + bw - 2, bot - 1 };
-            HBRUSH fBr = CreateSolidBrush(baseCol);
-            FillRect(memDC, &fR, fBr);
-            DeleteObject(fBr);
-        }
-
-        // Peak line
-        float clampedPk = std::clamp(peak, 0.0f, 1.0f);
-        int pkY = bot - static_cast<int>(clampedPk * barH);
-        if (pkY < bot - 2) {
-            RECT pkR{ x + 1, std::max(top, pkY - 2), x + bw - 1, std::max(top + 2, pkY + 1) };
-            HBRUSH pBr = CreateSolidBrush(clipped ? kColRed : kColGreen);
-            FillRect(memDC, &pkR, pBr);
-            DeleteObject(pBr);
-        }
-
-        // Clip dot
-        RECT clipR{ x + bw / 2 - 4, top - 8, x + bw / 2 + 4, top - 2 };
-        HBRUSH cBr = CreateSolidBrush(clipped ? kColRed : RGB(46, 52, 68));
-        FillRect(memDC, &clipR, cBr);
-        DeleteObject(cBr);
-
-        // Label
-        SetTextColor(memDC, baseCol);
-        RECT lR{ x - 10, bot + 4, x + bw + 10, h - 4 };
-        DrawTextW(memDC, label, -1, &lR, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    };
-
-    drawBar(28, 36, app.meterPeakL, app.meterRmsL, kColLeft, L"LEFT", app.clipHoldL > 0);
-    drawBar(94, 36, app.meterPeakR, app.meterRmsR, kColRight, L"RIGHT", app.clipHoldR > 0);
-
-    BitBlt(hdc, r.left, r.top, w, h, memDC, 0, 0, SRCCOPY);
-    SelectObject(memDC, oldBmp);
-    DeleteObject(bmp);
-    DeleteDC(memDC);
-}
-
-void onExportEqualizerApo(AppState& app) {
-    std::wstring defaultDir = presets::isEqualizerApoInstalled() ? presets::defaultEqualizerApoConfigPath() : L"";
-    wchar_t filePath[MAX_PATH] = L"splitamp_eq.txt";
-
-    OPENFILENAMEW ofn{};
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = app.hWnd;
-    ofn.lpstrFilter = L"Equalizer APO Config (*.txt)\0*.txt\0All Files (*.*)\0*.*\0";
-    ofn.lpstrFile = filePath;
-    ofn.nMaxFile = MAX_PATH;
-    ofn.lpstrInitialDir = defaultDir.empty() ? nullptr : defaultDir.c_str();
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
-    ofn.lpstrDefExt = L"txt";
-
-    if (GetSaveFileNameW(&ofn)) {
-        if (presets::exportEqualizerApoFile(filePath, app.params)) {
-            std::wstring msg = L"Exported Equalizer APO config to:\n" + std::wstring(filePath) +
-                L"\n\nTip: To use this system-wide on your USB speaker, add:\n"
-                L"Include: splitamp_eq.txt\n"
-                L"to Equalizer APO's config.txt (or save directly to config.txt).";
-            MessageBoxW(app.hWnd, msg.c_str(), L"Equalizer APO Export Complete", MB_OK | MB_ICONINFORMATION);
-        } else {
-            MessageBoxW(app.hWnd, L"Failed to write file. Check permissions (Program Files may require Administrator).", L"Export Failed", MB_OK | MB_ICONERROR);
-        }
-    }
-}
-
-void handleStartStop(AppState& app) {
-    if (app.engine.isRunning()) {
-        app.engine.stop();
-        SetWindowTextW(app.hBtnStart, L"▶ START ENGINE");
-        SetWindowTextW(app.hLblStatus, L"Stopped");
-        return;
-    }
-
-    int inIdx = static_cast<int>(SendMessageW(app.hCmbInput, CB_GETCURSEL, 0, 0));
-    int outIdx = static_cast<int>(SendMessageW(app.hCmbOutput, CB_GETCURSEL, 0, 0));
-    if (inIdx < 0 || inIdx >= static_cast<int>(app.inputDevices.size()) ||
-        outIdx < 0 || outIdx >= static_cast<int>(app.outputDevices.size())) {
-        MessageBoxW(app.hWnd, L"Please select both an Input source and an Output device.", L"Device Required", MB_OK | MB_ICONWARNING);
-        return;
-    }
-
-    int sigIdx = static_cast<int>(SendMessageW(app.hCmbTest, CB_GETCURSEL, 0, 0));
-    app.engine.setTestSignal(static_cast<audio::TestSignal>(std::max(0, sigIdx)));
-
-    std::wstring err;
-    if (!app.engine.start(app.inputDevices[inIdx], app.outputDevices[outIdx], err)) {
-        MessageBoxW(app.hWnd, err.c_str(), L"Cannot Start Audio Engine", MB_OK | MB_ICONWARNING);
-        return;
-    }
-
-    SetWindowTextW(app.hBtnStart, L"■ STOP ENGINE");
-    SetWindowTextW(app.hLblStatus, L"Running");
-}
-
-void createUi(HWND hwnd, AppState& app) {
-    app.hWnd = hwnd;
-    setDarkTitleBar(hwnd);
-
-    app.fontTitle = CreateFontW(22, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-    app.fontHeader = CreateFontW(15, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-    app.fontUi = CreateFontW(14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-    app.fontSmall = CreateFontW(12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-    app.brushBg = CreateSolidBrush(kColBg);
-    app.brushCard = CreateSolidBrush(kColCard);
-
-    // Header
-    makeLabel(hwnd, L"SplitAmp EQ", 24, 12, 200, 28, app.fontTitle);
-    makeLabel(hwnd, L"Native C++ Amplifier  •  L/R Active Crossover (LR4)  •  10-Band Equalizer", 24, 40, 480, 18, app.fontSmall);
-
-    app.hLblStatus = makeLabel(hwnd, L"Ready", 470, 22, 130, 22, app.fontSmall, SS_RIGHT);
-    app.hChkBypass = makeCheck(hwnd, L"Bypass", ID_CHK_BYPASS, 608, 18, 66, 28, app.fontUi);
-    app.hBtnStart = makeButton(hwnd, L"▶ START ENGINE", ID_BTN_START, 680, 16, 132, 32, app.fontHeader);
-    makeButton(hwnd, L"Save All", ID_BTN_SAVE_INI, 820, 16, 86, 32, app.fontHeader);
-    makeButton(hwnd, L"Export APO", ID_BTN_EXPORT_APO, 914, 16, 138, 32, app.fontUi);
-
-    // Routing & Quick Presets Bar
-    makeLabel(hwnd, L"Input:", 24, 72, 42, 20, app.fontSmall);
-    app.hCmbInput = makeCombo(hwnd, ID_CMB_INPUT, 66, 68, 250, 220, app.fontSmall);
-
-    makeLabel(hwnd, L"Output:", 326, 72, 48, 20, app.fontSmall);
-    app.hCmbOutput = makeCombo(hwnd, ID_CMB_OUTPUT, 376, 68, 260, 220, app.fontSmall);
-
-    makeButton(hwnd, L"↻", ID_BTN_REFRESH, 642, 68, 30, 24, app.fontUi);
-
-    makeLabel(hwnd, L"Test Tone:", 686, 72, 62, 20, app.fontSmall);
-    app.hCmbTest = makeCombo(hwnd, ID_CMB_TEST_SIGNAL, 750, 68, 178, 160, app.fontSmall);
-    SendMessageW(app.hCmbTest, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Off (Use Live Input)"));
-    SendMessageW(app.hCmbTest, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Bass + Treble Split"));
-    SendMessageW(app.hCmbTest, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Pink Noise"));
-    SendMessageW(app.hCmbTest, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Sine Sweep"));
-    SendMessageW(app.hCmbTest, CB_SETCURSEL, 0, 0);
-
-    // Preset row
-    makeLabel(hwnd, L"Quick Presets:", 24, 102, 86, 20, app.fontSmall);
-    makeButton(hwnd, L"L: Bass  /  R: Treble (Split)", ID_BTN_PRESET_SPLIT, 114, 98, 176, 26, app.fontSmall);
-    makeButton(hwnd, L"L: Treble  /  R: Bass (Swap)", ID_BTN_PRESET_SWAP, 298, 98, 176, 26, app.fontSmall);
-    makeButton(hwnd, L"Rich USB Stereo", ID_BTN_PRESET_RICH, 482, 98, 130, 26, app.fontSmall);
-    makeButton(hwnd, L"Flat Neutral", ID_BTN_PRESET_FLAT, 620, 98, 100, 26, app.fontSmall);
-    app.hChkAutoStart = makeCheck(hwnd, L"Start with Windows (background)", ID_CHK_AUTOSTART, 732, 100, 210, 22, app.fontSmall);
-    Button_SetCheck(app.hChkAutoStart, presets::isRunOnStartupEnabled() ? BST_CHECKED : BST_UNCHECKED);
-    app.hChkLiveApo = makeCheck(hwnd, L"Live APO Sync", ID_CHK_LIVE_APO, 948, 100, 108, 22, app.fontSmall);
-    app.liveApoSync = presets::isEqualizerApoInstalled();
-    Button_SetCheck(app.hChkLiveApo, app.liveApoSync ? BST_CHECKED : BST_UNCHECKED);
-
-    // Helper for channel crossover card controls
-    auto fillRouteCombo = [](HWND cb) {
-        SendMessageW(cb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Stereo"));
-        SendMessageW(cb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Mono Sum (L+R)"));
-        SendMessageW(cb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Left Only"));
-        SendMessageW(cb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Right Only"));
-    };
-    auto fillRoleCombo = [](HWND cb) {
-        SendMessageW(cb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Full Range"));
-        SendMessageW(cb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Bass (Low-Pass)"));
-        SendMessageW(cb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Midrange (Band-Pass)"));
-        SendMessageW(cb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Treble / Tweeter (High-Pass)"));
-    };
-
-    // LEFT CHANNEL CARD (x=20..528, y=326..482)
-    makeLabel(hwnd, L"LEFT CHANNEL  (Dedicated Output)", 36, 336, 300, 20, app.fontHeader);
-    app.hChkLMute = makeCheck(hwnd, L"Mute", ID_CHK_L_MUTE, 360, 334, 62, 22, app.fontSmall);
-    app.hChkLPhase = makeCheck(hwnd, L"Invert Ø", ID_CHK_L_PHASE, 430, 334, 80, 22, app.fontSmall);
-
-    makeLabel(hwnd, L"Source:", 36, 368, 52, 18, app.fontSmall);
-    app.hCmbLRoute = makeCombo(hwnd, ID_CMB_L_ROUTE, 92, 364, 152, 140, app.fontSmall);
-    fillRouteCombo(app.hCmbLRoute);
-
-    makeLabel(hwnd, L"Role:", 258, 368, 36, 18, app.fontSmall);
-    app.hCmbLRole = makeCombo(hwnd, ID_CMB_L_ROLE, 296, 364, 212, 140, app.fontSmall);
-    fillRoleCombo(app.hCmbLRole);
-
-    app.hLblLLow = makeLabel(hwnd, L"Cutoff/Low: 250 Hz", 36, 398, 160, 18, app.fontSmall);
-    app.hSldLLow = makeSlider(hwnd, ID_SLD_L_LOW, 196, 394, 312, 24, 40, 6000);
-
-    app.hLblLHigh = makeLabel(hwnd, L"Mid High: 2.50 kHz", 36, 426, 160, 18, app.fontSmall);
-    app.hSldLHigh = makeSlider(hwnd, ID_SLD_L_HIGH, 196, 422, 312, 24, 200, 12000);
-
-    app.hLblLGain = makeLabel(hwnd, L"Ch Gain: +2.0 dB", 36, 454, 160, 18, app.fontSmall);
-    app.hSldLGain = makeSlider(hwnd, ID_SLD_L_GAIN, 196, 450, 312, 24, 0, 300); // -18 to +12 dB
-
-    // RIGHT CHANNEL CARD (x=544..1054, y=326..482)
-    makeLabel(hwnd, L"RIGHT CHANNEL  (Dedicated Output)", 560, 336, 300, 20, app.fontHeader);
-    app.hChkRMute = makeCheck(hwnd, L"Mute", ID_CHK_R_MUTE, 884, 334, 62, 22, app.fontSmall);
-    app.hChkRPhase = makeCheck(hwnd, L"Invert Ø", ID_CHK_R_PHASE, 954, 334, 80, 22, app.fontSmall);
-
-    makeLabel(hwnd, L"Source:", 560, 368, 52, 18, app.fontSmall);
-    app.hCmbRRoute = makeCombo(hwnd, ID_CMB_R_ROUTE, 616, 364, 152, 140, app.fontSmall);
-    fillRouteCombo(app.hCmbRRoute);
-
-    makeLabel(hwnd, L"Role:", 782, 368, 36, 18, app.fontSmall);
-    app.hCmbRRole = makeCombo(hwnd, ID_CMB_R_ROLE, 820, 364, 214, 140, app.fontSmall);
-    fillRoleCombo(app.hCmbRRole);
-
-    app.hLblRLow = makeLabel(hwnd, L"Cutoff/Low: 250 Hz", 560, 398, 160, 18, app.fontSmall);
-    app.hSldRLow = makeSlider(hwnd, ID_SLD_R_LOW, 720, 394, 314, 24, 40, 6000);
-
-    app.hLblRHigh = makeLabel(hwnd, L"Mid High: 2.50 kHz", 560, 426, 160, 18, app.fontSmall);
-    app.hSldRHigh = makeSlider(hwnd, ID_SLD_R_HIGH, 720, 422, 314, 24, 200, 12000);
-
-    app.hLblRGain = makeLabel(hwnd, L"Ch Gain: +1.0 dB", 560, 454, 160, 18, app.fontSmall);
-    app.hSldRGain = makeSlider(hwnd, ID_SLD_R_GAIN, 720, 450, 314, 24, 0, 300);
-
-    // 10-BAND EQUALIZER CARD (x=20..736, y=494..708)
-    makeLabel(hwnd, L"10-BAND EQUALIZER", 36, 504, 160, 20, app.fontHeader);
-    app.hBtnEqLeft = makeButton(hwnd, L"[• LEFT EQ]", ID_BTN_EQ_LEFT, 210, 500, 106, 26, app.fontSmall);
-    app.hBtnEqRight = makeButton(hwnd, L"RIGHT EQ", ID_BTN_EQ_RIGHT, 322, 500, 106, 26, app.fontSmall);
-    app.hChkLinkEq = makeCheck(hwnd, L"Link L/R", ID_CHK_LINK_EQ, 444, 503, 86, 22, app.fontSmall);
-    makeButton(hwnd, L"Reset EQ", ID_BTN_EQ_RESET, 636, 500, 82, 26, app.fontSmall);
-
-    for (int i = 0; i < dsp::kNumEqBands; ++i) {
-        int colX = 36 + i * 68;
-        app.hLblEqVal[i] = makeLabel(hwnd, L"+0.0", colX - 2, 536, 58, 16, app.fontSmall, SS_CENTER);
-        app.hSldEq[i] = makeSlider(hwnd, ID_SLD_EQ_BASE + i, colX + 12, 554, 30, 120, 0, 240, true);
-        makeLabel(hwnd, dsp::kEqLabels[i], colX - 2, 678, 58, 16, app.fontSmall, SS_CENTER);
-    }
-
-    // MASTER AMPLIFIER & 3D SURROUND CARD (x=752..1054, y=494..708)
-    makeLabel(hwnd, L"AMPLIFIER  &  3D SURROUND", 768, 502, 260, 20, app.fontHeader);
-
-    app.hLblMaster = makeLabel(hwnd, L"Preamp / Amp: +3.0 dB", 768, 526, 260, 16, app.fontSmall);
-    app.hSldMaster = makeSlider(hwnd, ID_SLD_MASTER_PREAMP, 766, 542, 268, 22, 0, 300); // -12 to +18 dB
-
-    app.hLblBass = makeLabel(hwnd, L"Bass Boost (90 Hz): +8.0 dB", 768, 566, 260, 16, app.fontSmall);
-    app.hSldBass = makeSlider(hwnd, ID_SLD_BASS_BOOST, 766, 582, 268, 22, 0, 180); // 0 to +18 dB subwoofer boost
-
-    app.hChkSurround = makeCheck(hwnd, L"Enable 3D Surround Sound", ID_CHK_SURROUND, 768, 608, 200, 20, app.fontSmall);
-
-    app.hLblSurroundWidth = makeLabel(hwnd, L"Stereo Width: 55%", 768, 632, 130, 16, app.fontSmall);
-    app.hSldSurroundWidth = makeSlider(hwnd, ID_SLD_SURROUND_WIDTH, 896, 628, 138, 22, 0, 100);
-
-    app.hLblSurroundDepth = makeLabel(hwnd, L"3D Room Depth: 35%", 768, 656, 130, 16, app.fontSmall);
-    app.hSldSurroundDepth = makeSlider(hwnd, ID_SLD_SURROUND_DEPTH, 896, 652, 138, 22, 0, 100);
-
-    app.hChkLimiter = makeCheck(hwnd, L"Soft Limiter (Anti-Clip)", ID_CHK_LIMITER, 768, 680, 152, 20, app.fontSmall);
-    makeButton(hwnd, L"Save", ID_BTN_SAVE_INI, 924, 678, 52, 23, app.fontSmall);
-    makeButton(hwnd, L"Load", ID_BTN_LOAD_INI, 982, 678, 52, 23, app.fontSmall);
-
-    populateDevices(app);
-    presets::SavedState loaded;
-    loaded.dsp = app.params;
-    loaded.liveApoSync = presets::isEqualizerApoInstalled();
-    if (presets::loadStateFromIni(getExeDirIniPath(), loaded)) {
-        app.params = loaded.dsp;
-        app.liveApoSync = loaded.liveApoSync && presets::isEqualizerApoInstalled();
-        applySavedDevices(app, loaded.inputDeviceId, loaded.outputDeviceId);
-    }
-    Button_SetCheck(app.hChkLiveApo, app.liveApoSync ? BST_CHECKED : BST_UNCHECKED);
-    syncUiFromParams(app);
-    if (app.liveApoSync) {
-        writeLiveApoConfigNow(app);
-    }
-    initTrayIcon(app);
-
-    if (app.startInBackground) {
-        // Auto-start live engine only if a real saved input device (not Test Generator) was configured
-        int inIdx = static_cast<int>(SendMessageW(app.hCmbInput, CB_GETCURSEL, 0, 0));
-        int outIdx = static_cast<int>(SendMessageW(app.hCmbOutput, CB_GETCURSEL, 0, 0));
-        if (inIdx > 0 && inIdx < static_cast<int>(app.inputDevices.size()) &&
-            outIdx >= 0 && outIdx < static_cast<int>(app.outputDevices.size())) {
-            std::wstring err;
-            app.engine.setTestSignal(audio::TestSignal::Off);
-            if (app.engine.start(app.inputDevices[inIdx], app.outputDevices[outIdx], err)) {
-                SetWindowTextW(app.hBtnStart, L"■ STOP ENGINE");
-                SetWindowTextW(app.hLblStatus, L"Running (Background)");
+// Read/Write parameter values by DragId
+double getControlValue(const AppState& app, DragId id) {
+    switch (id) {
+        case DragId::L_Gain:      return app.params.left.gainDb;
+        case DragId::L_Limit:     return app.params.limiterEnabled ? 1.0 : 0.0;
+        case DragId::L_Low90:     return app.params.bassBoostDb;
+        case DragId::L_Mid150:    return app.params.left.crossoverLowHz;
+        case DragId::L_Sub65:     return app.params.left.eqGainDb[1];
+        case DragId::L_Send:      return app.params.surroundWidth;
+        case DragId::L_Route:     return static_cast<double>(app.params.left.route);
+        case DragId::L_Fader:     return app.params.left.gainDb;
+
+        case DragId::R_Gain:      return app.params.right.gainDb;
+        case DragId::R_Limit:     return app.params.limiterEnabled ? 1.0 : 0.0;
+        case DragId::R_High:      return app.params.right.eqGainDb[8];
+        case DragId::R_Mid:       return app.params.right.eqGainDb[5];
+        case DragId::R_Low:       return app.params.right.crossoverLowHz;
+        case DragId::R_Send:      return app.params.surroundDepth;
+        case DragId::R_Route:     return static_cast<double>(app.params.right.route);
+        case DragId::R_Fader:     return app.params.right.gainDb;
+
+        case DragId::SurWidth:    return app.params.surroundWidth;
+        case DragId::SurDepth:    return app.params.surroundDepth;
+        case DragId::MasterFader: return app.params.masterPreampDb;
+
+        default:
+            if (id >= DragId::Eq0 && id <= DragId::Eq9) {
+                int b = static_cast<int>(id) - static_cast<int>(DragId::Eq0);
+                const auto& ch = (app.activeEqChannel == 0) ? app.params.left : app.params.right;
+                return ch.eqGainDb[b];
             }
-        }
-        hideToTray(app);
-    } else {
-        SetTimer(hwnd, kTimerIdMeters, 33, nullptr); // ~30 FPS meter update (paused automatically in tray)
+            return 0.0;
     }
 }
 
-void onSliderMoved(AppState& app, HWND slider) {
-    if (app.syncingUi) return;
-    int id = GetDlgCtrlID(slider);
-    int pos = static_cast<int>(SendMessageW(slider, TBM_GETPOS, 0, 0));
+void setControlValue(AppState& app, DragId id, double val) {
+    switch (id) {
+        case DragId::L_Gain:
+        case DragId::L_Fader:
+            app.params.left.gainDb = std::clamp(val, -18.0, 12.0);
+            break;
+        case DragId::L_Limit:
+        case DragId::R_Limit:
+            app.params.limiterEnabled = (val >= 0.5);
+            break;
+        case DragId::L_Low90:
+            app.params.bassBoostDb = std::clamp(val, 0.0, 18.0);
+            break;
+        case DragId::L_Mid150:
+            app.params.left.crossoverLowHz = std::clamp(val, 40.0, 600.0);
+            break;
+        case DragId::L_Sub65:
+            app.params.left.eqGainDb[1] = std::clamp(val, -12.0, 12.0);
+            break;
+        case DragId::L_Send:
+        case DragId::SurWidth:
+            app.params.surroundWidth = std::clamp(val, 0.0, 1.0);
+            if (app.params.surroundWidth > 0.01) app.params.surroundEnabled = true;
+            break;
+        case DragId::L_Route:
+            app.params.left.route = static_cast<dsp::InputRoute>(std::clamp(static_cast<int>(std::round(val)), 0, 3));
+            break;
 
-    if (id >= ID_SLD_EQ_BASE && id < ID_SLD_EQ_BASE + dsp::kNumEqBands) {
-        int band = id - ID_SLD_EQ_BASE;
-        double gainDb = 12.0 - (pos / 10.0);
-        if (app.params.linkEq) {
-            app.params.left.eqGainDb[band] = gainDb;
-            app.params.right.eqGainDb[band] = gainDb;
-        } else {
-            auto& ch = (app.activeEqChannel == 0) ? app.params.left : app.params.right;
-            ch.eqGainDb[band] = gainDb;
-        }
-        SetWindowTextW(app.hLblEqVal[band], formatDb(gainDb).c_str());
-    } else if (id == ID_SLD_L_LOW) {
-        double val = static_cast<double>(pos);
-        if (app.params.left.role == dsp::ChannelRole::MidBandPass && val > app.params.left.crossoverHighHz - 20.0) {
-            val = std::max(40.0, app.params.left.crossoverHighHz - 20.0);
-            SendMessageW(slider, TBM_SETPOS, TRUE, static_cast<int>(val));
-        }
-        app.params.left.crossoverLowHz = val;
-        SetWindowTextW(app.hLblLLow, (L"Cutoff/Low: " + formatHz(val)).c_str());
-    } else if (id == ID_SLD_L_HIGH) {
-        double val = static_cast<double>(pos);
-        if (app.params.left.role == dsp::ChannelRole::MidBandPass && val < app.params.left.crossoverLowHz + 20.0) {
-            val = std::min(12000.0, app.params.left.crossoverLowHz + 20.0);
-            SendMessageW(slider, TBM_SETPOS, TRUE, static_cast<int>(val));
-        }
-        app.params.left.crossoverHighHz = val;
-        SetWindowTextW(app.hLblLHigh, (L"Mid High: " + formatHz(val)).c_str());
-    } else if (id == ID_SLD_L_GAIN) {
-        app.params.left.gainDb = (pos / 10.0) - 18.0;
-        SetWindowTextW(app.hLblLGain, (L"Ch Gain: " + formatDb(app.params.left.gainDb)).c_str());
-    } else if (id == ID_SLD_R_LOW) {
-        double val = static_cast<double>(pos);
-        if (app.params.right.role == dsp::ChannelRole::MidBandPass && val > app.params.right.crossoverHighHz - 20.0) {
-            val = std::max(40.0, app.params.right.crossoverHighHz - 20.0);
-            SendMessageW(slider, TBM_SETPOS, TRUE, static_cast<int>(val));
-        }
-        app.params.right.crossoverLowHz = val;
-        SetWindowTextW(app.hLblRLow, (L"Cutoff/Low: " + formatHz(val)).c_str());
-    } else if (id == ID_SLD_R_HIGH) {
-        double val = static_cast<double>(pos);
-        if (app.params.right.role == dsp::ChannelRole::MidBandPass && val < app.params.right.crossoverLowHz + 20.0) {
-            val = std::min(12000.0, app.params.right.crossoverLowHz + 20.0);
-            SendMessageW(slider, TBM_SETPOS, TRUE, static_cast<int>(val));
-        }
-        app.params.right.crossoverHighHz = val;
-        SetWindowTextW(app.hLblRHigh, (L"Mid High: " + formatHz(val)).c_str());
-    } else if (id == ID_SLD_R_GAIN) {
-        app.params.right.gainDb = (pos / 10.0) - 18.0;
-        SetWindowTextW(app.hLblRGain, (L"Ch Gain: " + formatDb(app.params.right.gainDb)).c_str());
-    } else if (id == ID_SLD_MASTER_PREAMP) {
-        app.params.masterPreampDb = (pos / 10.0) - 12.0;
-        SetWindowTextW(app.hLblMaster, (L"Preamp / Amp: " + formatDb(app.params.masterPreampDb)).c_str());
-    } else if (id == ID_SLD_BASS_BOOST) {
-        app.params.bassBoostDb = pos / 10.0;
-        SetWindowTextW(app.hLblBass, (L"Bass Boost (90 Hz): " + formatDb(app.params.bassBoostDb)).c_str());
-    } else if (id == ID_SLD_SURROUND_WIDTH) {
-        app.params.surroundWidth = pos / 100.0;
-        wchar_t sbuf[64]{};
-        swprintf_s(sbuf, L"Stereo Width: %d%%", pos);
-        SetWindowTextW(app.hLblSurroundWidth, sbuf);
-    } else if (id == ID_SLD_SURROUND_DEPTH) {
-        app.params.surroundDepth = pos / 100.0;
-        wchar_t sbuf[64]{};
-        swprintf_s(sbuf, L"3D Room Depth: %d%%", pos);
-        SetWindowTextW(app.hLblSurroundDepth, sbuf);
+        case DragId::R_Gain:
+        case DragId::R_Fader:
+            app.params.right.gainDb = std::clamp(val, -18.0, 12.0);
+            break;
+        case DragId::R_High:
+            app.params.right.eqGainDb[8] = std::clamp(val, -12.0, 12.0);
+            break;
+        case DragId::R_Mid:
+            app.params.right.eqGainDb[5] = std::clamp(val, -12.0, 12.0);
+            break;
+        case DragId::R_Low:
+            app.params.right.crossoverLowHz = std::clamp(val, 40.0, 1200.0);
+            break;
+        case DragId::R_Send:
+        case DragId::SurDepth:
+            app.params.surroundDepth = std::clamp(val, 0.0, 1.0);
+            if (app.params.surroundDepth > 0.01) app.params.surroundEnabled = true;
+            break;
+        case DragId::R_Route:
+            app.params.right.route = static_cast<dsp::InputRoute>(std::clamp(static_cast<int>(std::round(val)), 0, 3));
+            break;
+
+        case DragId::MasterFader:
+            app.params.masterPreampDb = std::clamp(val, -12.0, 18.0);
+            break;
+
+        default:
+            if (id >= DragId::Eq0 && id <= DragId::Eq9) {
+                int b = static_cast<int>(id) - static_cast<int>(DragId::Eq0);
+                double g = std::clamp(val, -12.0, 12.0);
+                if (app.params.linkEq) {
+                    app.params.left.eqGainDb[b] = g;
+                    app.params.right.eqGainDb[b] = g;
+                } else {
+                    auto& ch = (app.activeEqChannel == 0) ? app.params.left : app.params.right;
+                    ch.eqGainDb[b] = g;
+                }
+            }
+            break;
     }
 
     app.dsp.setParams(app.params);
-    InvalidateRect(app.hWnd, &app.graphRect, FALSE);
-    UpdateWindow(app.hWnd); // Force instant visual response on every slider drag pixel
     scheduleLiveApoSync(app);
+    InvalidateRect(app.hWnd, nullptr, FALSE);
+}
+
+double normVal(double v, double mn, double mx) {
+    return std::clamp((v - mn) / (mx - mn), 0.0, 1.0);
+}
+
+void buildHitZones(AppState& app) {
+    app.zones.clear();
+    auto addKnob = [&](DragId id, float cx, float cy, float r, double mn, double mx, double def) {
+        int ri = static_cast<int>(r + 8);
+        app.zones.push_back({ id, ControlKind::Knob, { static_cast<int>(cx) - ri, static_cast<int>(cy) - ri, static_cast<int>(cx) + ri, static_cast<int>(cy) + ri }, mn, mx, def });
+    };
+    auto addFader = [&](DragId id, float cx, float top, float h, double mn, double mx, double def) {
+        app.zones.push_back({ id, ControlKind::Fader, { static_cast<int>(cx) - 22, static_cast<int>(top) - 14, static_cast<int>(cx) + 22, static_cast<int>(top + h) + 14 }, mn, mx, def });
+    };
+    auto addBtn = [&](DragId id, int x, int y, int w, int h) {
+        app.zones.push_back({ id, ControlKind::Button, { x, y, x + w, y + h }, 0, 1, 0 });
+    };
+
+    // CH 1 LEFT / SUB role pills (FULL / BASS / MID / TREB)
+    for (int i = 0; i < 4; ++i) {
+        addBtn(static_cast<DragId>(static_cast<int>(DragId::L_RoleFull) + i), 36 + i * 40, 66, 37, 20);
+    }
+    addKnob(DragId::L_Gain,   74, 120, 19, -18.0, 12.0, 3.0);
+    addKnob(DragId::L_Limit,  74, 186, 19, 0.0, 1.0, 1.0);
+    addKnob(DragId::L_Low90,  74, 252, 18, 0.0, 18.0, 6.0);
+    addKnob(DragId::L_Mid150, 74, 318, 18, 40.0, 600.0, 150.0);
+    addKnob(DragId::L_Sub65,  74, 384, 18, -12.0, 12.0, 4.5);
+    addKnob(DragId::L_Send,   74, 450, 18, 0.0, 1.0, 0.55);
+    addKnob(DragId::L_Route,  74, 518, 18, 0.0, 3.0, 1.0);
+    addBtn(DragId::L_On,      44, 578, 52, 34);
+    addBtn(DragId::L_Pfl,     106, 588, 28, 22);
+    addFader(DragId::L_Fader, 174, 486, 124, -18.0, 12.0, 3.0);
+
+    // CH 2 RIGHT / SAT role pills (FULL / BASS / MID / TREB)
+    for (int i = 0; i < 4; ++i) {
+        addBtn(static_cast<DragId>(static_cast<int>(DragId::R_RoleFull) + i), 222 + i * 40, 66, 37, 20);
+    }
+    addKnob(DragId::R_Gain,   260, 120, 19, -18.0, 12.0, 0.0);
+    addKnob(DragId::R_Limit,  260, 186, 19, 0.0, 1.0, 1.0);
+    addKnob(DragId::R_High,   260, 252, 18, -12.0, 12.0, 3.0);
+    addKnob(DragId::R_Mid,    260, 318, 18, -12.0, 12.0, 1.0);
+    addKnob(DragId::R_Low,    260, 384, 18, 40.0, 1200.0, 150.0);
+    addKnob(DragId::R_Send,   260, 450, 18, 0.0, 1.0, 0.35);
+    addKnob(DragId::R_Route,  260, 518, 18, 0.0, 3.0, 1.0);
+    addBtn(DragId::R_On,      230, 578, 52, 34);
+    addBtn(DragId::R_Pfl,     292, 588, 28, 22);
+    addFader(DragId::R_Fader, 360, 486, 124, -18.0, 12.0, 0.0);
+
+    // Clickable separate EQ tabs right under the graph
+    addBtn(DragId::Tab_EqLeft,  512, 344, 148, 28);
+    addBtn(DragId::Tab_EqRight, 672, 344, 158, 28);
+
+    // 10-Band Graphic EQ faders
+    for (int i = 0; i < 10; ++i) {
+        float fx = 466.0f + i * 44.5f;
+        addFader(static_cast<DragId>(static_cast<int>(DragId::Eq0) + i), fx, 412, 184, -12.0, 12.0, 0.0);
+    }
+
+    // Right Yamaha Blue FX / Surround & BT Panel
+    addKnob(DragId::SurWidth,  1004, 232, 23, 0.0, 1.0, 0.55);
+    addKnob(DragId::SurDepth,  1106, 232, 23, 0.0, 1.0, 0.35);
+    addBtn(DragId::SurToggle,  978, 288, 154, 26);
+    addBtn(DragId::BtButton,   978, 326, 154, 34);
+    addFader(DragId::MasterFader, 1118, 418, 190, -12.0, 18.0, 0.0);
+}
+
+void drawConsoleFrame(HDC hdc, AppState& app) {
+    using namespace console;
+
+    HDC memDC = CreateCompatibleDC(hdc);
+    HBITMAP bmp = CreateCompatibleBitmap(hdc, kWinW, kWinH);
+    HGDIOBJ oldBmp = SelectObject(memDC, bmp);
+
+    Graphics g(memDC);
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+
+    FontFamily ff(L"Segoe UI");
+    Font fontTitle(&ff, 15.0f, FontStyleBold, UnitPixel);
+    Font fontHdr(&ff, 13.0f, FontStyleBold, UnitPixel);
+    Font fontLbl(&ff, 11.5f, FontStyleBold, UnitPixel);
+    Font fontSmall(&ff, 10.5f, FontStyleRegular, UnitPixel);
+    Font fontTiny(&ff, 9.5f, FontStyleRegular, UnitPixel);
+    Font fontHz(&ff, 15.0f, FontStyleBold, UnitPixel);
+
+    // Outer dark brushed metal chassis
+    drawBrushedRect(g, 0, 0, kWinW, kWinH, 0, Col(255, 36, 42, 52), Col(255, 22, 26, 32), Col(255, 14, 16, 20));
+    drawBrushedRect(g, 8, 8, kWinW - 16, kWinH - 16, 6, Col(255, 30, 35, 44), Col(255, 20, 24, 30), Col(255, 58, 66, 80));
+
+    // Corner Phillips mounting screws
+    drawScrew(g, 20, 334);
+    drawScrew(g, kWinW - 20, 334);
+
+    StringFormat sfC;
+    sfC.SetAlignment(StringAlignmentCenter);
+    sfC.SetLineAlignment(StringAlignmentCenter);
+    SolidBrush whiteBr(Col(255, 244, 248, 254));
+    SolidBrush mutedBr(Col(255, 168, 180, 198));
+
+    auto roleName = [](dsp::ChannelRole r) -> const wchar_t* {
+        switch (r) {
+            case dsp::ChannelRole::BassLowPass:    return L"SUB";
+            case dsp::ChannelRole::MidBandPass:    return L"MID";
+            case dsp::ChannelRole::TrebleHighPass: return L"TREB";
+            case dsp::ChannelRole::FullRange:
+            default:                               return L"FULL";
+        }
+    };
+    auto drawRolePills = [&](int startX, dsp::ChannelRole activeRole, Color accent) {
+        const wchar_t* names[4] = { L"FULL", L"BASS", L"MID", L"TREB" };
+        for (int i = 0; i < 4; ++i) {
+            bool on = (static_cast<int>(activeRole) == i);
+            float px = static_cast<float>(startX + i * 40);
+            drawBrushedRect(g, px, 66, 37, 20, 4,
+                            on ? Color(255, accent.GetR(), accent.GetG(), accent.GetB()) : Col(255, 36, 44, 56),
+                            on ? Color(255, static_cast<BYTE>(accent.GetR() * 0.65f), static_cast<BYTE>(accent.GetG() * 0.65f), static_cast<BYTE>(accent.GetB() * 0.65f)) : Col(255, 22, 27, 35),
+                            on ? Col(255, 255, 255, 255) : Col(255, 62, 72, 88));
+            SolidBrush tb(on ? Col(255, 14, 18, 24) : Col(255, 184, 196, 214));
+            g.DrawString(names[i], -1, &fontTiny, RectF(px, 66, 37, 20), &sfC, &tb);
+        }
+    };
+
+    // ================= CH 1 LEFT / SUB =================
+    drawBrushedRect(g, 28, 28, 174, 616, 6, Col(255, 34, 40, 50), Col(255, 22, 26, 34), Col(255, 54, 62, 76));
+    drawBrushedRect(g, 29, 29, 172, 32, 4, Col(255, 26, 92, 176), Col(255, 18, 66, 132), Col(255, 52, 128, 220));
+    std::wstring ch1Title = std::wstring(L"CH 1 LEFT • ") + roleName(app.params.left.role);
+    g.DrawString(ch1Title.c_str(), -1, &fontHdr, RectF(29, 29, 172, 32), &sfC, &whiteBr);
+    drawRolePills(36, app.params.left.role, Col(255, 255, 168, 62));
+
+    drawRotaryKnob(g, 74, 120, 19, normVal(app.params.left.gainDb, -18, 12), Col(255, 236, 240, 246), L"GAIN", L"dB", L"-18", L"+12", fontLbl, fontTiny);
+    drawRotaryKnob(g, 74, 186, 19, app.params.limiterEnabled ? 0.78 : 0.08, Col(255, 242, 204, 64), L"COMP /", L"LIMIT", L"OFF", L"ON", fontLbl, fontTiny);
+    drawRotaryKnob(g, 74, 252, 18, normVal(app.params.bassBoostDb, 0, 18), Col(255, 62, 196, 108), L"LOW", L"90 Hz", L"0", L"+18", fontLbl, fontTiny);
+    drawRotaryKnob(g, 74, 318, 18, normVal(app.params.left.crossoverLowHz, 40, 600), Col(255, 62, 196, 108), L"MID", L"XOVER", L"40", L"600", fontLbl, fontTiny);
+    drawRotaryKnob(g, 74, 384, 18, normVal(app.params.left.eqGainDb[1], -12, 12), Col(255, 62, 196, 108), L"SUB", L"62 Hz", L"-12", L"+12", fontLbl, fontTiny);
+    drawRotaryKnob(g, 74, 450, 18, app.params.surroundWidth, Col(255, 48, 152, 236), L"SEND", L"WIDTH", L"0", L"100", fontLbl, fontTiny);
+    drawRotaryKnob(g, 74, 518, 18, normVal(static_cast<double>(app.params.left.route), 0, 3), Col(255, 224, 68, 62), L"ROUTE", L"/ PAN", L"ST", L"R", fontLbl, fontTiny);
+
+    drawAmberOnButton(g, 44, 578, 52, 34, !app.params.left.muted, fontHdr);
+    g.DrawString(L"PEAK", -1, &fontTiny, RectF(42, 616, 56, 14), &sfC, &mutedBr);
+
+    SolidBrush pflLed1(app.activeEqChannel == 0 ? Col(255, 255, 168, 48) : Col(255, 60, 42, 26));
+    g.FillEllipse(&pflLed1, 115.0f, 591.0f, 10.0f, 10.0f);
+    g.DrawString(L"EQ 1", -1, &fontTiny, RectF(102, 616, 36, 14), &sfC, app.activeEqChannel == 0 ? &whiteBr : &mutedBr);
+    SolidBrush peakLed1(app.clipHoldL > 0 ? Col(255, 255, 64, 58) : Col(255, 58, 24, 24));
+    g.FillEllipse(&peakLed1, 115.0f, 574.0f, 10.0f, 10.0f);
+
+    drawHardwareFader(g, 174, 486, 124, normVal(app.params.left.gainDb, -18, 12), false, false, fontTiny);
+    g.DrawString(L"CH 1", -1, &fontSmall, RectF(154, 618, 40, 14), &sfC, &whiteBr);
+
+    // ================= CH 2 RIGHT / SAT =================
+    drawBrushedRect(g, 214, 28, 174, 616, 6, Col(255, 34, 40, 50), Col(255, 22, 26, 34), Col(255, 54, 62, 76));
+    drawBrushedRect(g, 215, 29, 172, 32, 4, Col(255, 26, 92, 176), Col(255, 18, 66, 132), Col(255, 52, 128, 220));
+    std::wstring ch2Title = std::wstring(L"CH 2 RIGHT • ") + roleName(app.params.right.role);
+    g.DrawString(ch2Title.c_str(), -1, &fontHdr, RectF(215, 29, 172, 32), &sfC, &whiteBr);
+    drawRolePills(222, app.params.right.role, Col(255, 56, 217, 255));
+
+    drawRotaryKnob(g, 260, 120, 19, normVal(app.params.right.gainDb, -18, 12), Col(255, 236, 240, 246), L"GAIN", L"dB", L"-18", L"+12", fontLbl, fontTiny);
+    drawRotaryKnob(g, 260, 186, 19, app.params.limiterEnabled ? 0.78 : 0.08, Col(255, 242, 204, 64), L"LIMIT", L"-0.5 dB", L"OFF", L"ON", fontLbl, fontTiny);
+    drawRotaryKnob(g, 260, 252, 18, normVal(app.params.right.eqGainDb[8], -12, 12), Col(255, 62, 196, 108), L"HIGH", L"8 kHz", L"-12", L"+12", fontLbl, fontTiny);
+    drawRotaryKnob(g, 260, 318, 18, normVal(app.params.right.eqGainDb[5], -12, 12), Col(255, 62, 196, 108), L"MID", L"1 kHz", L"-12", L"+12", fontLbl, fontTiny);
+    drawRotaryKnob(g, 260, 384, 18, normVal(app.params.right.crossoverLowHz, 40, 1200), Col(255, 62, 196, 108), L"LOW", L"HPF Hz", L"40", L"1.2k", fontLbl, fontTiny);
+    drawRotaryKnob(g, 260, 450, 18, app.params.surroundDepth, Col(255, 48, 152, 236), L"SEND", L"DEPTH", L"0", L"100", fontLbl, fontTiny);
+    drawRotaryKnob(g, 260, 518, 18, normVal(static_cast<double>(app.params.right.route), 0, 3), Col(255, 224, 68, 62), L"PAN", L"ROUTE", L"ST", L"R", fontLbl, fontTiny);
+
+    drawAmberOnButton(g, 230, 578, 52, 34, !app.params.right.muted, fontHdr);
+    g.DrawString(L"PEAK", -1, &fontTiny, RectF(228, 616, 56, 14), &sfC, &mutedBr);
+
+    SolidBrush pflLed2(app.activeEqChannel == 1 ? Col(255, 56, 217, 255) : Col(255, 28, 48, 60));
+    g.FillEllipse(&pflLed2, 301.0f, 591.0f, 10.0f, 10.0f);
+    g.DrawString(L"EQ 2", -1, &fontTiny, RectF(288, 616, 36, 14), &sfC, app.activeEqChannel == 1 ? &whiteBr : &mutedBr);
+    SolidBrush peakLed2(app.clipHoldR > 0 ? Col(255, 255, 64, 58) : Col(255, 58, 24, 24));
+    g.FillEllipse(&peakLed2, 301.0f, 574.0f, 10.0f, 10.0f);
+
+    drawHardwareFader(g, 360, 486, 124, normVal(app.params.right.gainDb, -18, 12), false, false, fontTiny);
+    g.DrawString(L"CH 2", -1, &fontSmall, RectF(340, 618, 40, 14), &sfC, &whiteBr);
+
+    // ================= CENTER: 10-BAND GRAPHIC EQ & LIVE CURVE =================
+    drawBrushedRect(g, 402, 28, 534, 616, 6, Col(255, 34, 40, 50), Col(255, 22, 26, 34), Col(255, 54, 62, 76));
+    g.DrawString(L"10-BAND GRAPHIC EQ & LIVE CURVE", -1, &fontTitle, RectF(402, 36, 534, 28), &sfC, &whiteBr);
+
+    // Recessed live crossover graph screen
+    float gx = 424, gy = 76, gw = 490, gh = 258;
+    drawBrushedRect(g, gx, gy, gw, gh, 8, Col(255, 18, 22, 28), Col(255, 11, 14, 18), Col(255, 58, 68, 84));
+
+    const float padL = 36, padR = 16, padT = 20, padB = 26;
+    const float pw = gw - padL - padR;
+    const float ph = gh - padT - padB;
+    const double minLog = std::log10(20.0);
+    const double maxLog = std::log10(20000.0);
+
+    Pen gridPen(Col(95, 92, 106, 128), 1.0f);
+    Pen zeroPen(Col(165, 142, 158, 180), 1.1f);
+    StringFormat sfR;
+    sfR.SetAlignment(StringAlignmentFar);
+    sfR.SetLineAlignment(StringAlignmentCenter);
+
+    for (int db = -12; db <= 12; db += 6) {
+        float y = gy + padT + static_cast<float>((12.0 - db) / 24.0 * ph);
+        g.DrawLine(db == 0 ? &zeroPen : &gridPen, gx + padL, y, gx + padL + pw, y);
+        wchar_t lbl[16]{};
+        swprintf_s(lbl, L"%+d", db);
+        g.DrawString(lbl, -1, &fontTiny, RectF(gx + 2, y - 7, padL - 6, 14), &sfR, &mutedBr);
+    }
+
+    const double gf[] = { 31, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000 };
+    const wchar_t* gl[] = { L"31", L"63", L"125", L"250", L"500", L"1k", L"2k", L"4k", L"8k", L"16k" };
+    for (int i = 0; i < 10; ++i) {
+        double t = (std::log10(gf[i]) - minLog) / (maxLog - minLog);
+        float x = gx + padL + static_cast<float>(t * pw);
+        g.DrawLine(&gridPen, x, gy + padT, x, gy + padT + ph);
+        g.DrawString(gl[i], -1, &fontTiny, RectF(x - 18, gy + padT + ph + 4, 36, 16), &sfC, &mutedBr);
+    }
+
+    // Plot smooth glowing amber & cyan curves with translucent fill
+    constexpr size_t kPts = 160;
+    std::vector<double> freqs(kPts), dbL(kPts), dbR(kPts);
+    for (size_t i = 0; i < kPts; ++i) {
+        double t = static_cast<double>(i) / static_cast<double>(kPts - 1);
+        freqs[i] = std::pow(10.0, minLog + t * (maxLog - minLog));
+    }
+    app.dsp.computeFrequencyResponse(0, freqs.data(), dbL.data(), kPts);
+    app.dsp.computeFrequencyResponse(1, freqs.data(), dbR.data(), kPts);
+
+    auto drawCurve = [&](const std::vector<double>& dbs, Color lineCol, Color fillTop) {
+        GraphicsPath strokePath, fillPath;
+        float baseY = gy + padT + ph;
+        for (size_t i = 0; i < kPts; ++i) {
+            double t = static_cast<double>(i) / static_cast<double>(kPts - 1);
+            float px = gx + padL + static_cast<float>(t * pw);
+            double clamped = std::clamp(dbs[i], -12.0, 12.0);
+            float py = gy + padT + static_cast<float>((12.0 - clamped) / 24.0 * ph);
+            if (i == 0) {
+                strokePath.StartFigure();
+                fillPath.StartFigure();
+                fillPath.AddLine(px, baseY, px, py);
+            } else {
+                strokePath.AddLine(px, py, px, py);
+                fillPath.AddLine(px, py, px, py);
+            }
+        }
+        // Build polyline points cleanly
+        std::vector<PointF> pts(kPts);
+        for (size_t i = 0; i < kPts; ++i) {
+            double t = static_cast<double>(i) / static_cast<double>(kPts - 1);
+            float px = gx + padL + static_cast<float>(t * pw);
+            double clamped = std::clamp(dbs[i], -12.0, 12.0);
+            float py = gy + padT + static_cast<float>((12.0 - clamped) / 24.0 * ph);
+            pts[i] = PointF(px, py);
+        }
+        GraphicsPath fp;
+        fp.AddLine(pts[0].X, baseY, pts[0].X, pts[0].Y);
+        fp.AddLines(pts.data(), static_cast<INT>(kPts));
+        fp.AddLine(pts[kPts - 1].X, pts[kPts - 1].Y, pts[kPts - 1].X, baseY);
+        fp.CloseFigure();
+
+        LinearGradientBrush fg(PointF(gx, gy + padT), PointF(gx, baseY), fillTop, Col(0, fillTop.GetR(), fillTop.GetG(), fillTop.GetB()));
+        g.FillPath(&fg, &fp);
+
+        Pen glowPen(Col(75, lineCol.GetR(), lineCol.GetG(), lineCol.GetB()), 5.0f);
+        g.DrawLines(&glowPen, pts.data(), static_cast<INT>(kPts));
+        Pen corePen(lineCol, 2.2f);
+        g.DrawLines(&corePen, pts.data(), static_cast<INT>(kPts));
+    };
+
+    drawCurve(dbL, Col(255, 255, 168, 62), Col(72, 255, 168, 62));
+    drawCurve(dbR, Col(255, 56, 217, 255), Col(72, 56, 217, 255));
+
+    // Clickable Separate EQ Channel Tabs under graph
+    bool eqL = (app.activeEqChannel == 0);
+    drawBrushedRect(g, 512, 344, 148, 28, 6,
+                    eqL ? Col(255, 76, 48, 22) : Col(255, 28, 34, 44),
+                    eqL ? Col(255, 52, 32, 16) : Col(255, 20, 24, 32),
+                    eqL ? Col(255, 255, 168, 62) : Col(255, 58, 68, 84));
+    SolidBrush ambBr(Col(255, 255, 168, 62));
+    g.FillRectangle(&ambBr, 528.0f, 357.0f, 14.0f, 3.0f);
+    g.DrawString(L"CH 1 (LEFT) EQ", -1, &fontLbl, RectF(546, 344, 106, 28), &sfC, eqL ? &whiteBr : &mutedBr);
+
+    bool eqR = (app.activeEqChannel == 1);
+    drawBrushedRect(g, 672, 344, 158, 28, 6,
+                    eqR ? Col(255, 20, 58, 76) : Col(255, 28, 34, 44),
+                    eqR ? Col(255, 14, 40, 54) : Col(255, 20, 24, 32),
+                    eqR ? Col(255, 56, 217, 255) : Col(255, 58, 68, 84));
+    SolidBrush cynBr(Col(255, 56, 217, 255));
+    g.FillRectangle(&cynBr, 688.0f, 357.0f, 14.0f, 3.0f);
+    g.DrawString(L"CH 2 (RIGHT) EQ", -1, &fontLbl, RectF(706, 344, 114, 28), &sfC, eqR ? &whiteBr : &mutedBr);
+
+    // 10-band EQ fader scales
+    const wchar_t* eqScale[] = { L"+12", L"+6", L"0", L"-6", L"-12" };
+    for (int s = 0; s < 5; ++s) {
+        float sy = 412.0f + (184.0f * s) / 4.0f;
+        g.DrawString(eqScale[s], -1, &fontTiny, RectF(412, sy - 7, 30, 14), &sfR, &mutedBr);
+        g.DrawString(eqScale[s], -1, &fontTiny, RectF(896, sy - 7, 30, 14), &sfC, &mutedBr);
+    }
+    const auto& activeEq = (app.activeEqChannel == 0) ? app.params.left : app.params.right;
+    for (int i = 0; i < 10; ++i) {
+        float fx = 466.0f + i * 44.5f;
+        drawHardwareFader(g, fx, 412, 184, normVal(activeEq.eqGainDb[i], -12, 12), false, false, fontTiny);
+        g.DrawString(gl[i], -1, &fontSmall, RectF(fx - 20, 616, 40, 16), &sfC, &whiteBr);
+    }
+
+    // ================= RIGHT: YAMAHA BLUE FX / SURROUND & BT =================
+    drawBrushedRect(g, 950, 28, 222, 616, 6, Col(255, 28, 66, 122), Col(255, 16, 42, 84), Col(255, 58, 120, 202));
+    g.DrawString(L"FX / SURROUND & BT", -1, &fontTitle, RectF(950, 38, 222, 28), &sfC, &whiteBr);
+
+    // Orange 7-segment live crossover readout
+    draw7SegHz(g, 982, 84, 158, 62, static_cast<int>(std::round(app.params.left.crossoverLowHz)), fontHz);
+    g.DrawString(L"FREQ / PRESET", -1, &fontLbl, RectF(950, 154, 222, 18), &sfC, &whiteBr);
+
+    // Two metallic dark rotary knobs: 3D WIDTH & ROOM DEPTH
+    drawRotaryKnob(g, 1004, 232, 23, app.params.surroundWidth, Col(255, 54, 62, 74), L"3D WIDTH", nullptr, nullptr, nullptr, fontLbl, fontTiny, false);
+    drawRotaryKnob(g, 1106, 232, 23, app.params.surroundDepth, Col(255, 54, 62, 74), L"ROOM DEPTH", nullptr, nullptr, nullptr, fontLbl, fontTiny, false);
+
+    // Clickable 3D Surround ON/OFF hardware button
+    bool surOn = app.params.surroundEnabled;
+    drawBrushedRect(g, 978, 288, 154, 26, 6,
+                    surOn ? Col(255, 92, 62, 168) : Col(255, 24, 34, 52),
+                    surOn ? Col(255, 62, 40, 118) : Col(255, 16, 22, 36),
+                    surOn ? Col(255, 196, 156, 255) : Col(255, 68, 92, 130));
+    g.DrawString(surOn ? L"●  3D SURROUND ON" : L"○  3D SURROUND OFF", -1, &fontLbl, RectF(978, 288, 154, 26), &sfC, &whiteBr);
+
+    // Bluetooth Receiver badge button
+    bool btOn = app.btReceiver.isConnected();
+    drawBrushedRect(g, 978, 326, 154, 34, 6,
+                    btOn ? Col(255, 28, 92, 152) : Col(255, 22, 34, 52),
+                    btOn ? Col(255, 18, 62, 112) : Col(255, 14, 22, 36),
+                    btOn ? Col(255, 86, 198, 255) : Col(255, 76, 106, 148));
+    std::wstring btTxt = btOn ? L"ᛒ  BT CONNECTED" : L"ᛒ  BT CONNECT";
+    g.DrawString(btTxt.c_str(), -1, &fontLbl, RectF(978, 326, 154, 34), &sfC, &whiteBr);
+
+    // Recessed LED Peak Meter Bridge
+    drawBrushedRect(g, 972, 396, 102, 214, 6, Col(255, 16, 20, 26), Col(255, 10, 12, 16), Col(255, 62, 86, 118));
+    g.DrawString(L"PEAK", -1, &fontTiny, RectF(978, 404, 34, 12), &sfC, &mutedBr);
+    g.DrawString(L"PEAK", -1, &fontTiny, RectF(1034, 404, 34, 12), &sfC, &mutedBr);
+
+    auto drawSegBar = [&](float bx, float peak, float rms, bool clip) {
+        const float top = 424.0f;
+        const float bot = 598.0f;
+        const int segs = 14;
+        const float gap = 2.5f;
+        const float sh = (bot - top - (segs - 1) * gap) / segs;
+        int lit = static_cast<int>(std::clamp(rms, 0.0f, 1.0f) * segs + 0.35f);
+        int pk = static_cast<int>(std::clamp(peak, 0.0f, 1.0f) * segs) - 1;
+        for (int s = 0; s < segs; ++s) {
+            float sy = bot - (s + 1) * sh - s * gap;
+            bool isOn = (s < lit) || (s == pk && pk >= 0);
+            Color c;
+            if (s >= 12)      c = isOn ? Col(255, 255, 72, 62) : Col(255, 50, 24, 26);
+            else if (s >= 9)  c = isOn ? Col(255, 255, 198, 46) : Col(255, 52, 42, 20);
+            else              c = isOn ? Col(255, 42, 224, 122) : Col(255, 18, 44, 34);
+            SolidBrush sb(c);
+            g.FillRectangle(&sb, bx, sy, 22.0f, sh);
+        }
+        SolidBrush cb(clip ? Col(255, 255, 64, 58) : Col(255, 42, 48, 56));
+        g.FillEllipse(&cb, bx + 7.5f, 415.0f, 7.0f, 7.0f);
+    };
+    drawSegBar(986, app.meterPeakL, app.meterRmsL, app.clipHoldL > 0);
+    drawSegBar(1040, app.meterPeakR, app.meterRmsR, app.clipHoldR > 0);
+
+    const wchar_t* mMarks[] = { L"+8", L"+3", L"0", L"-3", L"-6", L"-12", L"-18", L"-24", L"-30" };
+    for (int i = 0; i < 9; ++i) {
+        float my = 424.0f + (170.0f * i) / 8.0f;
+        g.DrawString(mMarks[i], -1, &fontTiny, RectF(1008, my - 6, 32, 12), &sfC, &mutedBr);
+    }
+    g.DrawString(L"L", -1, &fontSmall, RectF(986, 616, 22, 16), &sfC, &whiteBr);
+    g.DrawString(L"R", -1, &fontSmall, RectF(1040, 616, 22, 16), &sfC, &whiteBr);
+
+    // Signature bright RED Master fader
+    drawHardwareFader(g, 1118, 418, 190, normVal(app.params.masterPreampDb, -12, 18), true, true, fontTiny);
+    g.DrawString(L"MASTER", -1, &fontSmall, RectF(1090, 616, 56, 16), &sfC, &whiteBr);
+
+    // Subtle bottom status readout
+    g.DrawString(app.statusMsg.c_str(), -1, &fontTiny, RectF(28, 646, 600, 16),
+                 nullptr, &mutedBr);
+
+    BitBlt(hdc, 0, 0, kWinW, kWinH, memDC, 0, 0, SRCCOPY);
+    SelectObject(memDC, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(memDC);
+}
+
+HitZone* findZone(AppState& app, int x, int y) {
+    POINT pt{ x, y };
+    for (auto& z : app.zones) {
+        if (PtInRect(&z.rect, pt)) return &z;
+    }
+    return nullptr;
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     AppState& app = *g_app;
 
     switch (msg) {
-        case WM_CREATE:
-            createUi(hwnd, app);
-            return 0;
+        case WM_CREATE: {
+            app.hWnd = hwnd;
+            BOOL dark = TRUE;
+            DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark));
+            buildHitZones(app);
+            populateDevices(app);
 
-        case WM_COMMAND: {
-            if (app.syncingUi) return 0;
-            int id = LOWORD(wParam);
-            int code = HIWORD(wParam);
-
-            switch (id) {
-                case ID_BTN_START:
-                    handleStartStop(app);
-                    return 0;
-                case ID_CHK_BYPASS:
-                    app.params.bypass = (Button_GetCheck(app.hChkBypass) == BST_CHECKED);
-                    break;
-                case ID_BTN_EXPORT_APO:
-                    onExportEqualizerApo(app);
-                    return 0;
-                case ID_BTN_REFRESH:
-                    populateDevices(app);
-                    return 0;
-                case ID_CMB_INPUT:
-                    if (code == CBN_SELCHANGE) {
-                        int inSel = static_cast<int>(SendMessageW(app.hCmbInput, CB_GETCURSEL, 0, 0));
-                        if (inSel > 0) {
-                            // Switching to a real input/loopback device: turn Test Tone off automatically
-                            SendMessageW(app.hCmbTest, CB_SETCURSEL, 0, 0);
-                            app.engine.setTestSignal(audio::TestSignal::Off);
-                        }
-                    }
-                    return 0;
-                case ID_CMB_TEST_SIGNAL:
-                    if (code == CBN_SELCHANGE) {
-                        int sel = static_cast<int>(SendMessageW(app.hCmbTest, CB_GETCURSEL, 0, 0));
-                        app.engine.setTestSignal(static_cast<audio::TestSignal>(std::max(0, sel)));
-                    }
-                    return 0;
-                case ID_BTN_PRESET_SPLIT:
-                    app.params = dsp::DspParams::MakeSplitBassTreble();
-                    syncUiFromParams(app);
-                    return 0;
-                case ID_BTN_PRESET_SWAP:
-                    app.params = dsp::DspParams::MakeSwappedTrebleBass();
-                    syncUiFromParams(app);
-                    return 0;
-                case ID_BTN_PRESET_RICH:
-                    app.params = dsp::DspParams::MakeRichUsbStereo();
-                    syncUiFromParams(app);
-                    return 0;
-                case ID_BTN_PRESET_FLAT:
-                    app.params = dsp::DspParams::MakeFlat();
-                    syncUiFromParams(app);
-                    return 0;
-                case ID_CMB_L_ROUTE:
-                    if (code == CBN_SELCHANGE) app.params.left.route = static_cast<dsp::InputRoute>(SendMessageW(app.hCmbLRoute, CB_GETCURSEL, 0, 0));
-                    break;
-                case ID_CMB_L_ROLE:
-                    if (code == CBN_SELCHANGE) {
-                        app.params.left.role = static_cast<dsp::ChannelRole>(SendMessageW(app.hCmbLRole, CB_GETCURSEL, 0, 0));
-                        updateControlEnableStates(app);
-                    }
-                    break;
-                case ID_CHK_L_MUTE:
-                    app.params.left.muted = (Button_GetCheck(app.hChkLMute) == BST_CHECKED);
-                    break;
-                case ID_CHK_L_PHASE:
-                    app.params.left.invertPhase = (Button_GetCheck(app.hChkLPhase) == BST_CHECKED);
-                    break;
-                case ID_CMB_R_ROUTE:
-                    if (code == CBN_SELCHANGE) app.params.right.route = static_cast<dsp::InputRoute>(SendMessageW(app.hCmbRRoute, CB_GETCURSEL, 0, 0));
-                    break;
-                case ID_CMB_R_ROLE:
-                    if (code == CBN_SELCHANGE) {
-                        app.params.right.role = static_cast<dsp::ChannelRole>(SendMessageW(app.hCmbRRole, CB_GETCURSEL, 0, 0));
-                        updateControlEnableStates(app);
-                    }
-                    break;
-                case ID_CHK_R_MUTE:
-                    app.params.right.muted = (Button_GetCheck(app.hChkRMute) == BST_CHECKED);
-                    break;
-                case ID_CHK_R_PHASE:
-                    app.params.right.invertPhase = (Button_GetCheck(app.hChkRPhase) == BST_CHECKED);
-                    break;
-                case ID_BTN_EQ_LEFT:
-                    app.activeEqChannel = 0;
-                    updateEqSlidersFromParams(app);
-                    return 0;
-                case ID_BTN_EQ_RIGHT:
-                    app.activeEqChannel = 1;
-                    updateEqSlidersFromParams(app);
-                    return 0;
-                case ID_CHK_LINK_EQ:
-                    app.params.linkEq = (Button_GetCheck(app.hChkLinkEq) == BST_CHECKED);
-                    if (app.params.linkEq) {
-                        const auto& src = (app.activeEqChannel == 0) ? app.params.left : app.params.right;
-                        app.params.left.eqGainDb = src.eqGainDb;
-                        app.params.right.eqGainDb = src.eqGainDb;
-                    }
-                    break;
-                case ID_BTN_EQ_RESET:
-                    if (app.params.linkEq) {
-                        app.params.left.eqGainDb.fill(0.0);
-                        app.params.right.eqGainDb.fill(0.0);
-                    } else {
-                        ((app.activeEqChannel == 0) ? app.params.left : app.params.right).eqGainDb.fill(0.0);
-                    }
-                    updateEqSlidersFromParams(app);
-                    break;
-                case ID_CHK_LIMITER:
-                    app.params.limiterEnabled = (Button_GetCheck(app.hChkLimiter) == BST_CHECKED);
-                    break;
-                case ID_CHK_SURROUND:
-                    app.params.surroundEnabled = (Button_GetCheck(app.hChkSurround) == BST_CHECKED);
-                    updateControlEnableStates(app);
-                    break;
-                case ID_CHK_AUTOSTART: {
-                    bool en = (Button_GetCheck(app.hChkAutoStart) == BST_CHECKED);
-                    if (!presets::setRunOnStartup(en, getExePath())) {
-                        MessageBoxW(hwnd, L"Could not update Windows startup setting.", L"Startup Error", MB_OK | MB_ICONWARNING);
-                        Button_SetCheck(app.hChkAutoStart, en ? BST_UNCHECKED : BST_CHECKED);
-                    } else {
-                        SetWindowTextW(app.hLblStatus, en ? L"Auto-start Enabled" : L"Auto-start Disabled");
-                    }
-                    return 0;
-                }
-                case ID_CHK_LIVE_APO:
-                    app.liveApoSync = (Button_GetCheck(app.hChkLiveApo) == BST_CHECKED);
-                    if (app.liveApoSync) {
-                        writeLiveApoConfigNow(app);
-                    } else {
-                        SetWindowTextW(app.hLblStatus, L"Live APO Sync Off");
-                    }
-                    return 0;
-                case ID_BTN_SAVE_INI: {
-                    saveCurrentState(app);
-                    bool autoStart = (Button_GetCheck(app.hChkAutoStart) == BST_CHECKED);
-                    presets::setRunOnStartup(autoStart, getExePath());
-                    if (app.liveApoSync) {
-                        writeLiveApoConfigNow(app);
-                    }
-                    SetWindowTextW(app.hLblStatus, L"All Saved + Live!");
-                    return 0;
-                }
-                case ID_BTN_LOAD_INI: {
-                    presets::SavedState loaded;
-                    loaded.dsp = app.params;
-                    if (presets::loadStateFromIni(getExeDirIniPath(), loaded)) {
-                        app.params = loaded.dsp;
-                        applySavedDevices(app, loaded.inputDeviceId, loaded.outputDeviceId);
-                        syncUiFromParams(app);
-                        SetWindowTextW(app.hLblStatus, L"Loaded from Device");
-                    }
-                    return 0;
-                }
-                case ID_TRAY_OPEN:
-                    restoreFromTray(app);
-                    return 0;
-                case ID_TRAY_START_STOP:
-                    handleStartStop(app);
-                    return 0;
-                case ID_TRAY_BYPASS:
-                    app.params.bypass = !app.params.bypass;
-                    Button_SetCheck(app.hChkBypass, app.params.bypass ? BST_CHECKED : BST_UNCHECKED);
-                    break;
-                case ID_TRAY_EXIT:
-                    app.reallyExit = true;
-                    DestroyWindow(hwnd);
-                    return 0;
+            presets::SavedState loaded;
+            loaded.dsp = app.params;
+            loaded.liveApoSync = presets::isEqualizerApoInstalled();
+            if (presets::loadStateFromIni(presets::getDeviceConfigPath(), loaded)) {
+                app.params = loaded.dsp;
+                app.liveApoSync = loaded.liveApoSync && presets::isEqualizerApoInstalled();
+                applySavedDevices(app, loaded.inputDeviceId, loaded.outputDeviceId);
             }
             app.dsp.setParams(app.params);
-            InvalidateRect(hwnd, &app.graphRect, FALSE);
-            UpdateWindow(hwnd);
-            scheduleLiveApoSync(app);
+            if (app.liveApoSync) writeLiveApoConfigNow(app);
+            populateBtDevices(app);
+            buildMenuBar(app);
+            initTrayIcon(app);
+
+            if (app.startInBackground) {
+                if (app.selectedInputIdx > 0 && app.selectedOutputIdx >= 0 &&
+                    app.selectedInputIdx < static_cast<int>(app.inputDevices.size()) &&
+                    app.selectedOutputIdx < static_cast<int>(app.outputDevices.size())) {
+                    std::wstring err;
+                    app.engine.setTestSignal(audio::TestSignal::Off);
+                    app.engine.start(app.inputDevices[app.selectedInputIdx], app.outputDevices[app.selectedOutputIdx], err);
+                }
+                hideToTray(app);
+            } else {
+                SetTimer(hwnd, kTimerIdMeters, 33, nullptr);
+            }
             return 0;
         }
 
-        case WM_TRAYICON:
-            if (lParam == WM_LBUTTONDBLCLK || lParam == WM_LBUTTONUP) {
-                restoreFromTray(app);
-            } else if (lParam == WM_RBUTTONUP) {
-                showTrayMenu(app);
+        case WM_COMMAND: {
+            int id = LOWORD(wParam);
+            if (id >= IDM_DEV_OUT_BASE && id < IDM_DEV_OUT_BASE + 32) {
+                app.selectedOutputIdx = id - IDM_DEV_OUT_BASE;
+                writeLiveApoConfigNow(app);
+                buildMenuBar(app);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (id >= IDM_DEV_IN_BASE && id < IDM_DEV_IN_BASE + 32) {
+                app.selectedInputIdx = id - IDM_DEV_IN_BASE;
+                if (app.selectedInputIdx > 0) app.engine.setTestSignal(audio::TestSignal::Off);
+                buildMenuBar(app);
+                return 0;
+            }
+            if (id >= IDM_DEV_BT_BASE && id < IDM_DEV_BT_BASE + 32) {
+                app.selectedBtIdx = id - IDM_DEV_BT_BASE;
+                buildMenuBar(app);
+                return 0;
+            }
+
+            switch (id) {
+                case IDM_FILE_SAVE:
+                    saveCurrentState(app);
+                    if (app.liveApoSync) writeLiveApoConfigNow(app);
+                    app.statusMsg = L"All Settings Saved to Device!";
+                    break;
+                case IDM_FILE_LOAD: {
+                    presets::SavedState loaded;
+                    loaded.dsp = app.params;
+                    if (presets::loadStateFromIni(presets::getDeviceConfigPath(), loaded)) {
+                        app.params = loaded.dsp;
+                        app.liveApoSync = loaded.liveApoSync;
+                        applySavedDevices(app, loaded.inputDeviceId, loaded.outputDeviceId);
+                        app.dsp.setParams(app.params);
+                        if (app.liveApoSync) writeLiveApoConfigNow(app);
+                        app.statusMsg = L"Reloaded Saved Settings";
+                    }
+                    break;
+                }
+                case IDM_FILE_EXPORT_APO: {
+                    wchar_t fp[MAX_PATH] = L"splitamp_eq.txt";
+                    OPENFILENAMEW ofn{ sizeof(ofn) };
+                    ofn.hwndOwner = hwnd;
+                    ofn.lpstrFilter = L"Equalizer APO Config (*.txt)\0*.txt\0All Files (*.*)\0*.*\0";
+                    ofn.lpstrFile = fp;
+                    ofn.nMaxFile = MAX_PATH;
+                    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+                    ofn.lpstrDefExt = L"txt";
+                    if (GetSaveFileNameW(&ofn)) {
+                        presets::exportEqualizerApoFile(fp, app.params, selectedOutputGuid(app));
+                        app.statusMsg = L"Exported Equalizer APO Config";
+                    }
+                    break;
+                }
+                case IDM_FILE_AUTOSTART: {
+                    bool en = !presets::isRunOnStartupEnabled();
+                    presets::setRunOnStartup(en, getExePath());
+                    buildMenuBar(app);
+                    app.statusMsg = en ? L"Auto-Start Enabled (Background)" : L"Auto-Start Disabled";
+                    break;
+                }
+                case IDM_FILE_HIDE_TRAY:
+                    hideToTray(app);
+                    return 0;
+                case IDM_FILE_EXIT:
+                    app.reallyExit = true;
+                    DestroyWindow(hwnd);
+                    return 0;
+                case IDM_EDIT_BYPASS:
+                    app.params.bypass = !app.params.bypass;
+                    app.dsp.setParams(app.params);
+                    scheduleLiveApoSync(app);
+                    buildMenuBar(app);
+                    break;
+                case IDM_EDIT_LIMITER:
+                    app.params.limiterEnabled = !app.params.limiterEnabled;
+                    app.dsp.setParams(app.params);
+                    scheduleLiveApoSync(app);
+                    buildMenuBar(app);
+                    break;
+                case IDM_EDIT_SURROUND:
+                    app.params.surroundEnabled = !app.params.surroundEnabled;
+                    app.dsp.setParams(app.params);
+                    scheduleLiveApoSync(app);
+                    buildMenuBar(app);
+                    break;
+                case IDM_EDIT_LINK_EQ:
+                    app.params.linkEq = !app.params.linkEq;
+                    buildMenuBar(app);
+                    break;
+                case IDM_EDIT_LEFT_EQ:
+                    app.activeEqChannel = 0;
+                    buildMenuBar(app);
+                    break;
+                case IDM_EDIT_RIGHT_EQ:
+                    app.activeEqChannel = 1;
+                    buildMenuBar(app);
+                    break;
+                case IDM_EDIT_RESET_EQ:
+                    app.params.left.eqGainDb.fill(0.0);
+                    app.params.right.eqGainDb.fill(0.0);
+                    app.dsp.setParams(app.params);
+                    scheduleLiveApoSync(app);
+                    break;
+                case IDM_VIEW_LIVE_APO:
+                    app.liveApoSync = !app.liveApoSync;
+                    if (app.liveApoSync) writeLiveApoConfigNow(app);
+                    else { restoreDefaultApo(); app.statusMsg = L"Default Flat Mode Restored"; }
+                    buildMenuBar(app);
+                    break;
+                case IDM_VIEW_REFRESH_DEV:
+                case IDM_DEV_BT_SCAN:
+                    populateDevices(app);
+                    populateBtDevices(app);
+                    buildMenuBar(app);
+                    app.statusMsg = app.btReceiver.statusText();
+                    break;
+                case IDM_PRESET_SPLIT:
+                    app.params = dsp::DspParams::MakeSplitBassTreble();
+                    app.dsp.setParams(app.params);
+                    writeLiveApoConfigNow(app);
+                    app.statusMsg = L"Preset: L=Subwoofer (150 Hz) / R=Satellite";
+                    break;
+                case IDM_PRESET_SWAP:
+                    app.params = dsp::DspParams::MakeSwappedTrebleBass();
+                    app.dsp.setParams(app.params);
+                    writeLiveApoConfigNow(app);
+                    app.statusMsg = L"Preset: L=Satellite / R=Subwoofer";
+                    break;
+                case IDM_PRESET_RICH:
+                    app.params = dsp::DspParams::MakeRichUsbStereo();
+                    app.dsp.setParams(app.params);
+                    writeLiveApoConfigNow(app);
+                    app.statusMsg = L"Preset: Rich USB Stereo + 3D Surround";
+                    break;
+                case IDM_PRESET_FLAT:
+                    app.params = dsp::DspParams::MakeFlat();
+                    app.dsp.setParams(app.params);
+                    writeLiveApoConfigNow(app);
+                    app.statusMsg = L"Preset: Flat Neutral";
+                    break;
+                case IDM_DEV_START_STOP:
+                    if (app.engine.isRunning()) {
+                        app.engine.stop();
+                        app.statusMsg = L"Live WASAPI Engine Stopped";
+                    } else if (!app.inputDevices.empty() && !app.outputDevices.empty()) {
+                        std::wstring err;
+                        if (!app.engine.start(app.inputDevices[app.selectedInputIdx], app.outputDevices[app.selectedOutputIdx], err)) {
+                            MessageBoxW(hwnd, err.c_str(), L"WASAPI Engine", MB_OK | MB_ICONINFORMATION);
+                        } else {
+                            app.statusMsg = L"Live WASAPI Engine Running";
+                        }
+                    }
+                    buildMenuBar(app);
+                    break;
+                case IDM_DEV_TONE_OFF:
+                case IDM_DEV_TONE_SPLIT:
+                case IDM_DEV_TONE_PINK:
+                case IDM_DEV_TONE_SWEEP:
+                    app.engine.setTestSignal(static_cast<audio::TestSignal>(id - IDM_DEV_TONE_OFF));
+                    buildMenuBar(app);
+                    break;
+                case IDM_DEV_BT_CONNECT:
+                    if (app.btReceiver.isConnected()) {
+                        app.btReceiver.disconnect();
+                        app.statusMsg = L"BT Disconnected";
+                    } else if (!app.btDevices.empty()) {
+                        app.btReceiver.connectAsync(app.btDevices[app.selectedBtIdx], [hwnd]() {
+                            PostMessageW(hwnd, WM_BT_STATUS, 0, 0);
+                        });
+                        app.statusMsg = app.btReceiver.statusText();
+                    } else {
+                        bt::BluetoothReceiver::openBluetoothSettings();
+                    }
+                    buildMenuBar(app);
+                    break;
+                case IDM_DEV_BT_SETTINGS:
+                    bt::BluetoothReceiver::openBluetoothSettings();
+                    break;
+                case IDM_HELP_ABOUT:
+                    MessageBoxW(hwnd,
+                        L"SplitAmp EQ — Console Edition\n\n"
+                        L"• Yamaha MG20XU-Inspired Native C++ Mixer UI\n"
+                        L"• 32 Hz LR4 Subsonic HPF + Mono Bass Summing\n"
+                        L"• Matched 24 dB/oct Linkwitz-Riley Crossover\n"
+                        L"• -0.5 dBFS Soft-Knee Brickwall Limiter\n"
+                        L"• Device-Scoped Live Equalizer APO Sync\n"
+                        L"• Built-in Bluetooth A2DP Phone Receiver\n\n"
+                        L"Tip: Drag knobs vertically, double-click any knob or fader to reset.",
+                        L"About SplitAmp EQ", MB_OK | MB_ICONINFORMATION);
+                    break;
+            }
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+
+        case WM_LBUTTONDOWN: {
+            int x = GET_X_LPARAM(lParam);
+            int y = GET_Y_LPARAM(lParam);
+            HitZone* z = findZone(app, x, y);
+            if (!z) return 0;
+
+            if (z->kind == ControlKind::Button) {
+                if (z->id >= DragId::L_RoleFull && z->id <= DragId::L_RoleTreb) {
+                    app.params.left.role = static_cast<dsp::ChannelRole>(static_cast<int>(z->id) - static_cast<int>(DragId::L_RoleFull));
+                    app.statusMsg = L"CH 1 Role Changed";
+                } else if (z->id >= DragId::R_RoleFull && z->id <= DragId::R_RoleTreb) {
+                    app.params.right.role = static_cast<dsp::ChannelRole>(static_cast<int>(z->id) - static_cast<int>(DragId::R_RoleFull));
+                    app.statusMsg = L"CH 2 Role Changed";
+                } else if (z->id == DragId::L_On) {
+                    app.params.left.muted = !app.params.left.muted;
+                } else if (z->id == DragId::R_On) {
+                    app.params.right.muted = !app.params.right.muted;
+                } else if (z->id == DragId::L_Pfl || z->id == DragId::Tab_EqLeft) {
+                    app.activeEqChannel = 0;
+                    app.statusMsg = L"Editing CH 1 (LEFT) 10-Band EQ";
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                } else if (z->id == DragId::R_Pfl || z->id == DragId::Tab_EqRight) {
+                    app.activeEqChannel = 1;
+                    app.statusMsg = L"Editing CH 2 (RIGHT) 10-Band EQ";
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                } else if (z->id == DragId::SurToggle) {
+                    app.params.surroundEnabled = !app.params.surroundEnabled;
+                    app.statusMsg = app.params.surroundEnabled ? L"3D Surround Sound ON" : L"3D Surround Sound OFF";
+                } else if (z->id == DragId::BtButton) {
+                    SendMessageW(hwnd, WM_COMMAND, IDM_DEV_BT_CONNECT, 0);
+                    return 0;
+                }
+                app.dsp.setParams(app.params);
+                scheduleLiveApoSync(app);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+
+            if (z->kind == ControlKind::Fader) {
+                double norm = 1.0 - static_cast<double>(y - (z->rect.top + 14)) / static_cast<double>(z->rect.bottom - z->rect.top - 28);
+                setControlValue(app, z->id, z->minVal + std::clamp(norm, 0.0, 1.0) * (z->maxVal - z->minVal));
+            }
+
+            app.activeDrag = z->id;
+            app.dragStartY = y;
+            app.dragStartVal = getControlValue(app, z->id);
+            SetCapture(hwnd);
+            return 0;
+        }
+
+        case WM_MOUSEMOVE: {
+            if (app.activeDrag == DragId::None) return 0;
+            int y = GET_Y_LPARAM(lParam);
+            for (const auto& z : app.zones) {
+                if (z.id == app.activeDrag) {
+                    if (z.kind == ControlKind::Knob) {
+                        double dy = static_cast<double>(app.dragStartY - y);
+                        double next = app.dragStartVal + (dy / 140.0) * (z.maxVal - z.minVal);
+                        setControlValue(app, z.id, next);
+                    } else if (z.kind == ControlKind::Fader) {
+                        double norm = 1.0 - static_cast<double>(y - (z.rect.top + 14)) / static_cast<double>(z.rect.bottom - z.rect.top - 28);
+                        setControlValue(app, z.id, z.minVal + std::clamp(norm, 0.0, 1.0) * (z.maxVal - z.minVal));
+                    }
+                    break;
+                }
             }
             return 0;
+        }
+
+        case WM_LBUTTONUP:
+            if (app.activeDrag != DragId::None) {
+                app.activeDrag = DragId::None;
+                ReleaseCapture();
+            }
+            return 0;
+
+        case WM_LBUTTONDBLCLK: {
+            HitZone* z = findZone(app, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+            if (z && z->kind != ControlKind::Button) {
+                setControlValue(app, z->id, z->defaultVal);
+            }
+            return 0;
+        }
+
+        case WM_MOUSEWHEEL: {
+            POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+            ScreenToClient(hwnd, &pt);
+            HitZone* z = findZone(app, pt.x, pt.y);
+            if (z && z->kind != ControlKind::Button) {
+                short delta = GET_WHEEL_DELTA_WPARAM(wParam);
+                double step = (z->maxVal - z->minVal) * (delta > 0 ? 0.03 : -0.03);
+                setControlValue(app, z->id, getControlValue(app, z->id) + step);
+            }
+            return 0;
+        }
+
+        case WM_BT_STATUS:
+            app.statusMsg = app.btReceiver.statusText();
+            buildMenuBar(app);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+
+        case WM_TRAYICON:
+            if (lParam == WM_LBUTTONUP || lParam == WM_LBUTTONDBLCLK) restoreFromTray(app);
+            else if (lParam == WM_RBUTTONUP) showTrayMenu(app);
+            return 0;
+
+        case WM_TIMER:
+            if (wParam == kTimerIdApoSync) {
+                KillTimer(hwnd, kTimerIdApoSync);
+                writeLiveApoConfigNow(app);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (wParam == kTimerIdMeters) {
+                auto m = app.dsp.consumeMeters();
+                app.meterPeakL = std::max(m.peakLeft, app.meterPeakL * 0.85f);
+                app.meterPeakR = std::max(m.peakRight, app.meterPeakR * 0.85f);
+                app.meterRmsL = m.rmsLeft;
+                app.meterRmsR = m.rmsRight;
+                if (m.clippedLeft) app.clipHoldL = 20; else if (app.clipHoldL > 0) --app.clipHoldL;
+                if (m.clippedRight) app.clipHoldR = 20; else if (app.clipHoldR > 0) --app.clipHoldR;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC hdc = BeginPaint(hwnd, &ps);
+            drawConsoleFrame(hdc, app);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
 
         case WM_CLOSE:
             if (!app.reallyExit) {
@@ -1165,111 +1265,25 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             DestroyWindow(hwnd);
             return 0;
 
-        case WM_HSCROLL:
-        case WM_VSCROLL:
-            if (lParam != 0) {
-                onSliderMoved(app, reinterpret_cast<HWND>(lParam));
-            }
-            return 0;
-
-        case WM_TIMER:
-            if (wParam == kTimerIdApoSync) {
-                KillTimer(hwnd, kTimerIdApoSync);
-                writeLiveApoConfigNow(app);
-                return 0;
-            }
-            if (wParam == kTimerIdMeters) {
-                auto m = app.dsp.consumeMeters();
-                app.meterPeakL = std::max(m.peakLeft, app.meterPeakL * 0.86f);
-                app.meterPeakR = std::max(m.peakRight, app.meterPeakR * 0.86f);
-                app.meterRmsL = m.rmsLeft;
-                app.meterRmsR = m.rmsRight;
-                if (m.clippedLeft) app.clipHoldL = 20;
-                else if (app.clipHoldL > 0) --app.clipHoldL;
-                if (m.clippedRight) app.clipHoldR = 20;
-                else if (app.clipHoldR > 0) --app.clipHoldR;
-
-                if (app.engine.isRunning()) {
-                    SetWindowTextW(app.hLblStatus, app.engine.lastStatus().c_str());
-                }
-                InvalidateRect(hwnd, &app.meterRect, FALSE);
-            }
-            return 0;
-
-        case WM_CTLCOLORSTATIC: {
-            HDC hdc = reinterpret_cast<HDC>(wParam);
-            HWND ctrl = reinterpret_cast<HWND>(lParam);
-            SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, kColText);
-            RECT cr{};
-            GetWindowRect(ctrl, &cr);
-            MapWindowPoints(nullptr, hwnd, reinterpret_cast<POINT*>(&cr), 2);
-            if (cr.top >= 326) {
-                return reinterpret_cast<LRESULT>(app.brushCard);
-            }
-            return reinterpret_cast<LRESULT>(app.brushBg);
-        }
-
-        case WM_CTLCOLORBTN: {
-            HDC hdc = reinterpret_cast<HDC>(wParam);
-            HWND ctrl = reinterpret_cast<HWND>(lParam);
-            SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, kColText);
-            RECT cr{};
-            GetWindowRect(ctrl, &cr);
-            MapWindowPoints(nullptr, hwnd, reinterpret_cast<POINT*>(&cr), 2);
-            if (cr.top >= 326) {
-                return reinterpret_cast<LRESULT>(app.brushCard);
-            }
-            return reinterpret_cast<LRESULT>(app.brushBg);
-        }
-
-        case WM_ERASEBKGND:
-            return 1; // Double-buffered / full paint handles background cleanly
-
-        case WM_PAINT: {
-            PAINTSTRUCT ps{};
-            HDC hdc = BeginPaint(hwnd, &ps);
-
-            RECT client{};
-            GetClientRect(hwnd, &client);
-            FillRect(hdc, &client, app.brushBg);
-
-            // Draw card frames
-            drawRoundCard(hdc, { 20, 326, 528, 482 }, kColCard, kColLeft, 8);   // Left channel card
-            drawRoundCard(hdc, { 544, 326, 1054, 482 }, kColCard, kColRight, 8); // Right channel card
-            drawRoundCard(hdc, { 20, 494, 736, 708 }, kColCard, kColBorder, 8);  // 10-band EQ card
-            drawRoundCard(hdc, { 752, 494, 1054, 708 }, kColCard, kColBorder, 8); // Master Amp & 3D Surround card
-
-            drawFrequencyGraph(hdc, app);
-            drawMeters(hdc, app);
-
-            EndPaint(hwnd, &ps);
-            return 0;
-        }
-
         case WM_DESTROY:
             KillTimer(hwnd, kTimerIdMeters);
-            removeTrayIcon(app);
+            KillTimer(hwnd, kTimerIdApoSync);
+            app.btReceiver.disconnect();
+            Shell_NotifyIconW(NIM_DELETE, &app.nid);
             saveCurrentState(app);
+            restoreDefaultApo();
             app.engine.stop();
-            if (app.fontTitle) DeleteObject(app.fontTitle);
-            if (app.fontHeader) DeleteObject(app.fontHeader);
-            if (app.fontUi) DeleteObject(app.fontUi);
-            if (app.fontSmall) DeleteObject(app.fontSmall);
-            if (app.brushBg) DeleteObject(app.brushBg);
-            if (app.brushCard) DeleteObject(app.brushCard);
+            if (app.hMenu) DestroyMenu(app.hMenu);
             PostQuitMessage(0);
             return 0;
     }
-
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) {
-    INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_BAR_CLASSES | ICC_STANDARD_CLASSES };
+    INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_STANDARD_CLASSES };
     InitCommonControlsEx(&icc);
 
     AppState app;
@@ -1278,32 +1292,40 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
         app.startInBackground = true;
     }
 
-    const wchar_t* kClassName = L"SplitAmpEQMainWindow";
+    Gdiplus::GdiplusStartupInput gsi;
+    Gdiplus::GdiplusStartup(&app.gdiplusToken, &gsi, nullptr);
+
+    if (!app.startInBackground) {
+        ui::showSplashAndAnimate(hInst, 1050);
+    }
+
+    const wchar_t* cls = L"SplitAmpEQConsoleWindow";
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
+    wc.style = CS_DBLCLKS;
     wc.lpfnWndProc = WndProc;
     wc.hInstance = hInst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = CreateSolidBrush(kColBg);
-    wc.lpszClassName = kClassName;
-    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
+    wc.lpszClassName = cls;
+    wc.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(IDI_APPICON));
+    wc.hIconSm = LoadIconW(hInst, MAKEINTRESOURCEW(IDI_APPICON));
     RegisterClassExW(&wc);
 
-    RECT wr{ 0, 0, 1074, 726 };
+    RECT wr{ 0, 0, kWinW, kWinH };
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    AdjustWindowRect(&wr, style, FALSE);
+    AdjustWindowRect(&wr, style, TRUE);
 
     HWND hwnd = CreateWindowExW(
-        0,
-        kClassName,
-        L"SplitAmp EQ — L/R Channel Crossover & Amplifier",
-        style,
+        0, cls, L"SplitAmp EQ", style,
         CW_USEDEFAULT, CW_USEDEFAULT,
         wr.right - wr.left, wr.bottom - wr.top,
         nullptr, nullptr, hInst, nullptr
     );
-
-    if (!hwnd) return 1;
+    if (!hwnd) {
+        Gdiplus::GdiplusShutdown(app.gdiplusToken);
+        return 1;
+    }
 
     if (!app.startInBackground) {
         ShowWindow(hwnd, nCmdShow);
@@ -1316,5 +1338,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
         DispatchMessageW(&msg);
     }
 
+    Gdiplus::GdiplusShutdown(app.gdiplusToken);
     return static_cast<int>(msg.wParam);
 }

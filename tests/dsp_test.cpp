@@ -1,7 +1,9 @@
 #include "dsp_engine.h"
+#include "presets.h"
 
 #include <cmath>
 #include <iostream>
+#include <string>
 #include <vector>
 
 namespace {
@@ -201,6 +203,53 @@ int main() {
         std::cerr << "FAIL: Output exceeded -0.5 dBFS brickwall ceiling!\n";
         return 1;
     }
+
+    // 10. Test Separate L/R 10-Band EQ Independence (boosting CH 1 does NOT boost CH 2)
+    auto sepEq = dsp::DspParams::MakeFlat();
+    sepEq.linkEq = false;
+    sepEq.left.eqGainDb[5] = 10.0;  // +10 dB @ 1 kHz on CH 1 ONLY
+    sepEq.right.eqGainDb[5] = 0.0;  // Flat on CH 2
+    engine.setParams(sepEq);
+    auto sepRes = measureSine(engine, 1000.0, 0.25f);
+    std::cout << "[Separate EQ]  Left(+10dB)=" << sepRes.left << "  Right(0dB)=" << sepRes.right << "\n";
+    if (sepRes.left < sepRes.right * 2.2) {
+        std::cerr << "FAIL: Separate L/R EQ leaked boost into Right channel!\n";
+        return 1;
+    }
+
+    // 11. Test Channel Role Switching (FULL / BASS / MID / TREB)
+    auto roles = dsp::DspParams::MakeFlat();
+    roles.left.role = dsp::ChannelRole::FullRange;
+    roles.right.role = dsp::ChannelRole::MidBandPass;
+    roles.right.crossoverLowHz = 400.0;
+    roles.right.crossoverHighHz = 2500.0;
+    engine.setParams(roles);
+    auto roleBass = measureSine(engine, 80.0, 0.3f);
+    auto roleMid = measureSine(engine, 1000.0, 0.3f);
+    std::cout << "[Role Mid BP]  80Hz R=" << roleBass.right << "  1kHz R=" << roleMid.right << "\n";
+    if (roleBass.right > roleMid.right * 0.15) {
+        std::cerr << "FAIL: MidBandPass role did not reject 80 Hz bass!\n";
+        return 1;
+    }
+
+    // 12. Test Equalizer APO Export contains GUID, 3D Surround Mid/Side + Delay BEFORE mono bass sum, and 32 Hz HPF
+    auto apoParams = dsp::DspParams::MakeSplitBassTreble();
+    apoParams.surroundEnabled = true;
+    apoParams.surroundWidth = 0.7;
+    apoParams.surroundDepth = 0.5;
+    std::wstring apoTxt = presets::buildEqualizerApoConfig(apoParams, L"{8dcbf6f1-db07-48a7-adb4-4a700899c601}");
+    size_t posDev = apoTxt.find(L"Device: {8dcbf6f1-db07-48a7-adb4-4a700899c601}");
+    size_t posSur = apoTxt.find(L"3D Surround Sound");
+    size_t posDelay = apoTxt.find(L"Delay:");
+    size_t posSub = apoTxt.find(L"Fc 32 Hz Q 0.7071");
+    size_t posMono = apoTxt.find(L"Copy: L=0.5*L+0.5*R");
+    if (posDev == std::wstring::npos || posSur == std::wstring::npos ||
+        posDelay == std::wstring::npos || posSub == std::wstring::npos ||
+        posMono == std::wstring::npos || !(posSur < posMono)) {
+        std::cerr << "FAIL: Equalizer APO config missing required Surround/Delay/Device/Subsonic ordering!\n";
+        return 1;
+    }
+    std::cout << "[APO Export]   GUID+Surround+Delay+32Hz+MonoOrder OK\n";
 
     std::cout << "ALL DSP TESTS PASSED.\n";
     return 0;
