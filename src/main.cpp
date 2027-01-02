@@ -14,9 +14,12 @@
 #include <windowsx.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #pragma comment(linker,"\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
@@ -28,6 +31,7 @@ constexpr int kWinH = 668;
 
 constexpr UINT_PTR kTimerIdMeters = 1;
 constexpr UINT_PTR kTimerIdApoSync = 2;
+constexpr UINT_PTR kTimerIdBootRetry = 3;
 constexpr UINT WM_TRAYICON = WM_APP + 101;
 constexpr UINT WM_BT_STATUS = WM_APP + 102;
 constexpr UINT kTrayIconId = 1;
@@ -118,11 +122,14 @@ struct AppState {
     std::vector<audio::AudioDeviceInfo> inputDevices;
     std::vector<audio::AudioDeviceInfo> outputDevices;
     std::vector<bt::BtDeviceInfo> btDevices;
-    int selectedInputIdx = 0;
-    int selectedOutputIdx = 0;
+    int selectedInputIdx = -1;
+    int selectedOutputIdx = -1;
     int selectedBtIdx = 0;
 
     int activeEqChannel = 0; // 0 = CH 1 LEFT / SUB, 1 = CH 2 RIGHT / SAT
+    std::wstring savedInputId;
+    std::wstring savedOutputId;
+    bool systemShuttingDown = false;
     bool liveApoSync = true;
     bool hiddenToTray = false;
     bool reallyExit = false;
@@ -137,7 +144,23 @@ struct AppState {
     int clipHoldR = 0;
 
     std::wstring statusMsg = L"Ready";
+    std::wstring lastAudioStatus = L"Stopped";
     std::vector<HitZone> zones;
+
+    // Cached offscreen backbuffer & frequency curve so idle CPU/RAM stay near zero
+    HDC backDC = nullptr;
+    HBITMAP backBmp = nullptr;
+    HGDIOBJ backOldBmp = nullptr;
+    bool curveDirty = true;
+    static constexpr size_t kCurvePts = 160;
+    std::vector<double> cachedFreqs;
+    std::vector<double> cachedDbL;
+    std::vector<double> cachedDbR;
+    std::atomic<bool> btScanning{false};
+    std::atomic<bool> btScanResultPending{false};
+    std::mutex btScanResultMutex;
+    std::vector<bt::BtDeviceInfo> pendingBtDevices;
+    std::thread btScanThread;
 
     DragId activeDrag = DragId::None;
     int dragStartY = 0;
@@ -213,8 +236,10 @@ void scheduleLiveApoSync(AppState& app) {
 void populateDevices(AppState& app) {
     app.inputDevices = audio::AudioEngine::enumerateInputDevices();
     app.outputDevices = audio::AudioEngine::enumerateOutputDevices();
-    if (app.selectedInputIdx >= static_cast<int>(app.inputDevices.size())) app.selectedInputIdx = 0;
-    if (app.selectedOutputIdx >= static_cast<int>(app.outputDevices.size())) {
+    if (app.selectedInputIdx < 0 || app.selectedInputIdx >= static_cast<int>(app.inputDevices.size())) {
+        app.selectedInputIdx = 0;
+    }
+    if (app.selectedOutputIdx < 0 || app.selectedOutputIdx >= static_cast<int>(app.outputDevices.size())) {
         app.selectedOutputIdx = 0;
         for (size_t i = 0; i < app.outputDevices.size(); ++i) {
             std::wstring lower = app.outputDevices[i].name;
@@ -243,6 +268,22 @@ void applySavedDevices(AppState& app, const std::wstring& inId, const std::wstri
 void populateBtDevices(AppState& app) {
     app.btDevices = app.btReceiver.scanDevices();
     if (app.selectedBtIdx >= static_cast<int>(app.btDevices.size())) app.selectedBtIdx = 0;
+}
+
+void scanBtDevicesAsync(AppState& app, HWND hwnd) {
+    bool expected = false;
+    if (!app.btScanning.compare_exchange_strong(expected, true)) return;
+    if (app.btScanThread.joinable()) app.btScanThread.join();
+    app.btScanThread = std::thread([&app, hwnd]() {
+        auto found = app.btReceiver.scanDevices();
+        {
+            std::lock_guard<std::mutex> lock(app.btScanResultMutex);
+            app.pendingBtDevices = std::move(found);
+        }
+        app.btScanResultPending.store(true, std::memory_order_release);
+        app.btScanning.store(false, std::memory_order_release);
+        if (IsWindow(hwnd)) PostMessageW(hwnd, WM_BT_STATUS, 0, 0);
+    });
 }
 
 void buildMenuBar(AppState& app) {
@@ -291,7 +332,7 @@ void buildMenuBar(AppState& app) {
         UINT fl = MF_STRING | (static_cast<int>(i) == app.selectedOutputIdx ? MF_CHECKED : 0);
         AppendMenuW(mOut, fl, IDM_DEV_OUT_BASE + i, app.outputDevices[i].name.c_str());
     }
-    AppendMenuW(mDev, MF_POPUP, reinterpret_cast<UINT_PTR>(mOut), L"Output Speaker (Scoped APO)");
+    AppendMenuW(mDev, MF_POPUP, reinterpret_cast<UINT_PTR>(mOut), L"Output Device (USB / Bluetooth)");
 
     HMENU mIn = CreatePopupMenu();
     for (size_t i = 0; i < app.inputDevices.size() && i < 32; ++i) {
@@ -489,6 +530,7 @@ void setControlValue(AppState& app, DragId id, double val) {
             break;
     }
 
+    app.curveDirty = true;
     app.dsp.setParams(app.params);
     scheduleLiveApoSync(app);
     InvalidateRect(app.hWnd, nullptr, FALSE);
@@ -562,9 +604,12 @@ void buildHitZones(AppState& app) {
 void drawConsoleFrame(HDC hdc, AppState& app) {
     using namespace console;
 
-    HDC memDC = CreateCompatibleDC(hdc);
-    HBITMAP bmp = CreateCompatibleBitmap(hdc, kWinW, kWinH);
-    HGDIOBJ oldBmp = SelectObject(memDC, bmp);
+    if (!app.backDC) {
+        app.backDC = CreateCompatibleDC(hdc);
+        app.backBmp = CreateCompatibleBitmap(hdc, kWinW, kWinH);
+        app.backOldBmp = SelectObject(app.backDC, app.backBmp);
+    }
+    HDC memDC = app.backDC;
 
     Graphics g(memDC);
     g.SetSmoothingMode(SmoothingModeAntiAlias);
@@ -706,34 +751,23 @@ void drawConsoleFrame(HDC hdc, AppState& app) {
         g.DrawString(gl[i], -1, &fontTiny, RectF(x - 18, gy + padT + ph + 4, 36, 16), &sfC, &mutedBr);
     }
 
-    // Plot smooth glowing amber & cyan curves with translucent fill
-    constexpr size_t kPts = 160;
-    std::vector<double> freqs(kPts), dbL(kPts), dbR(kPts);
-    for (size_t i = 0; i < kPts; ++i) {
-        double t = static_cast<double>(i) / static_cast<double>(kPts - 1);
-        freqs[i] = std::pow(10.0, minLog + t * (maxLog - minLog));
-    }
-    app.dsp.computeFrequencyResponse(0, freqs.data(), dbL.data(), kPts);
-    app.dsp.computeFrequencyResponse(1, freqs.data(), dbR.data(), kPts);
-
-    auto drawCurve = [&](const std::vector<double>& dbs, Color lineCol, Color fillTop) {
-        GraphicsPath strokePath, fillPath;
-        float baseY = gy + padT + ph;
+    // Plot smooth glowing amber & cyan curves (recomputed ONLY when params change!)
+    constexpr size_t kPts = AppState::kCurvePts;
+    if (app.curveDirty || app.cachedFreqs.size() != kPts) {
+        app.cachedFreqs.resize(kPts);
+        app.cachedDbL.resize(kPts);
+        app.cachedDbR.resize(kPts);
         for (size_t i = 0; i < kPts; ++i) {
             double t = static_cast<double>(i) / static_cast<double>(kPts - 1);
-            float px = gx + padL + static_cast<float>(t * pw);
-            double clamped = std::clamp(dbs[i], -12.0, 12.0);
-            float py = gy + padT + static_cast<float>((12.0 - clamped) / 24.0 * ph);
-            if (i == 0) {
-                strokePath.StartFigure();
-                fillPath.StartFigure();
-                fillPath.AddLine(px, baseY, px, py);
-            } else {
-                strokePath.AddLine(px, py, px, py);
-                fillPath.AddLine(px, py, px, py);
-            }
+            app.cachedFreqs[i] = std::pow(10.0, minLog + t * (maxLog - minLog));
         }
-        // Build polyline points cleanly
+        app.dsp.computeFrequencyResponse(0, app.cachedFreqs.data(), app.cachedDbL.data(), kPts);
+        app.dsp.computeFrequencyResponse(1, app.cachedFreqs.data(), app.cachedDbR.data(), kPts);
+        app.curveDirty = false;
+    }
+
+    auto drawCurve = [&](const std::vector<double>& dbs, Color lineCol, Color fillTop) {
+        float baseY = gy + padT + ph;
         std::vector<PointF> pts(kPts);
         for (size_t i = 0; i < kPts; ++i) {
             double t = static_cast<double>(i) / static_cast<double>(kPts - 1);
@@ -757,8 +791,8 @@ void drawConsoleFrame(HDC hdc, AppState& app) {
         g.DrawLines(&corePen, pts.data(), static_cast<INT>(kPts));
     };
 
-    drawCurve(dbL, Col(255, 255, 168, 62), Col(72, 255, 168, 62));
-    drawCurve(dbR, Col(255, 56, 217, 255), Col(72, 56, 217, 255));
+    drawCurve(app.cachedDbL, Col(255, 255, 168, 62), Col(72, 255, 168, 62));
+    drawCurve(app.cachedDbR, Col(255, 56, 217, 255), Col(72, 56, 217, 255));
 
     // Clickable Separate EQ Channel Tabs under graph
     bool eqL = (app.activeEqChannel == 0);
@@ -863,14 +897,13 @@ void drawConsoleFrame(HDC hdc, AppState& app) {
     drawHardwareFader(g, 1118, 418, 190, normVal(app.params.masterPreampDb, -12, 18), true, true, fontTiny);
     g.DrawString(L"MASTER", -1, &fontSmall, RectF(1090, 616, 56, 16), &sfC, &whiteBr);
 
-    // Subtle bottom status readout
-    g.DrawString(app.statusMsg.c_str(), -1, &fontTiny, RectF(28, 646, 600, 16),
-                 nullptr, &mutedBr);
+    // Subtle bottom status readout with clear Live APO indicator
+    std::wstring foot = (app.liveApoSync ? L"● LIVE APO ON  •  " : L"○ LIVE APO OFF (View → Live APO Sync)  •  ")
+        + selectedOutputName(app) + L"  •  " + app.statusMsg;
+    SolidBrush footBr(app.liveApoSync ? Col(255, 86, 224, 150) : Col(255, 255, 168, 76));
+    g.DrawString(foot.c_str(), -1, &fontTiny, RectF(28, 646, 900, 16), nullptr, &footBr);
 
     BitBlt(hdc, 0, 0, kWinW, kWinH, memDC, 0, 0, SRCCOPY);
-    SelectObject(memDC, oldBmp);
-    DeleteObject(bmp);
-    DeleteDC(memDC);
 }
 
 HitZone* findZone(AppState& app, int x, int y) {
@@ -897,14 +930,28 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             loaded.liveApoSync = presets::isEqualizerApoInstalled();
             if (presets::loadStateFromIni(presets::getDeviceConfigPath(), loaded)) {
                 app.params = loaded.dsp;
-                app.liveApoSync = loaded.liveApoSync && presets::isEqualizerApoInstalled();
+                app.savedInputId = loaded.inputDeviceId;
+                app.savedOutputId = loaded.outputDeviceId;
                 applySavedDevices(app, loaded.inputDeviceId, loaded.outputDeviceId);
             }
+            // Safety: never launch silently muted on both channels
+            if (app.params.left.muted && app.params.right.muted) {
+                app.params.left.muted = false;
+                app.params.right.muted = false;
+            }
+            // Always enable Live APO Sync automatically when Equalizer APO is installed
+            // so the L/R crossover split takes effect immediately on every launch/restart.
+            app.liveApoSync = presets::isEqualizerApoInstalled();
+            app.curveDirty = true;
             app.dsp.setParams(app.params);
             if (app.liveApoSync) writeLiveApoConfigNow(app);
-            populateBtDevices(app);
             buildMenuBar(app);
             initTrayIcon(app);
+            // Scan Bluetooth devices asynchronously so UI startup NEVER freezes
+            scanBtDevicesAsync(app, hwnd);
+
+            // Re-sync devices & APO shortly after boot in case USB/headphone audio finishes initializing late
+            SetTimer(hwnd, kTimerIdBootRetry, 3000, nullptr);
 
             if (app.startInBackground) {
                 if (app.selectedInputIdx > 0 && app.selectedOutputIdx >= 0 &&
@@ -925,7 +972,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             int id = LOWORD(wParam);
             if (id >= IDM_DEV_OUT_BASE && id < IDM_DEV_OUT_BASE + 32) {
                 app.selectedOutputIdx = id - IDM_DEV_OUT_BASE;
+                if (app.selectedOutputIdx >= 0 && app.selectedOutputIdx < static_cast<int>(app.outputDevices.size())) {
+                    app.savedOutputId = app.outputDevices[app.selectedOutputIdx].id;
+                }
                 writeLiveApoConfigNow(app);
+                saveCurrentState(app);
                 buildMenuBar(app);
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
@@ -955,6 +1006,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         app.params = loaded.dsp;
                         app.liveApoSync = loaded.liveApoSync;
                         applySavedDevices(app, loaded.inputDeviceId, loaded.outputDeviceId);
+                        app.curveDirty = true;
                         app.dsp.setParams(app.params);
                         if (app.liveApoSync) writeLiveApoConfigNow(app);
                         app.statusMsg = L"Reloaded Saved Settings";
@@ -992,18 +1044,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     return 0;
                 case IDM_EDIT_BYPASS:
                     app.params.bypass = !app.params.bypass;
+                    app.curveDirty = true;
                     app.dsp.setParams(app.params);
                     scheduleLiveApoSync(app);
                     buildMenuBar(app);
                     break;
                 case IDM_EDIT_LIMITER:
                     app.params.limiterEnabled = !app.params.limiterEnabled;
+                    app.curveDirty = true;
                     app.dsp.setParams(app.params);
                     scheduleLiveApoSync(app);
                     buildMenuBar(app);
                     break;
                 case IDM_EDIT_SURROUND:
                     app.params.surroundEnabled = !app.params.surroundEnabled;
+                    app.curveDirty = true;
                     app.dsp.setParams(app.params);
                     scheduleLiveApoSync(app);
                     buildMenuBar(app);
@@ -1023,6 +1078,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 case IDM_EDIT_RESET_EQ:
                     app.params.left.eqGainDb.fill(0.0);
                     app.params.right.eqGainDb.fill(0.0);
+                    app.curveDirty = true;
                     app.dsp.setParams(app.params);
                     scheduleLiveApoSync(app);
                     break;
@@ -1035,30 +1091,34 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 case IDM_VIEW_REFRESH_DEV:
                 case IDM_DEV_BT_SCAN:
                     populateDevices(app);
-                    populateBtDevices(app);
+                    scanBtDevicesAsync(app, hwnd);
                     buildMenuBar(app);
-                    app.statusMsg = app.btReceiver.statusText();
+                    app.statusMsg = L"Scanning Bluetooth devices...";
                     break;
                 case IDM_PRESET_SPLIT:
                     app.params = dsp::DspParams::MakeSplitBassTreble();
+                    app.curveDirty = true;
                     app.dsp.setParams(app.params);
                     writeLiveApoConfigNow(app);
                     app.statusMsg = L"Preset: L=Subwoofer (150 Hz) / R=Satellite";
                     break;
                 case IDM_PRESET_SWAP:
                     app.params = dsp::DspParams::MakeSwappedTrebleBass();
+                    app.curveDirty = true;
                     app.dsp.setParams(app.params);
                     writeLiveApoConfigNow(app);
                     app.statusMsg = L"Preset: L=Satellite / R=Subwoofer";
                     break;
                 case IDM_PRESET_RICH:
                     app.params = dsp::DspParams::MakeRichUsbStereo();
+                    app.curveDirty = true;
                     app.dsp.setParams(app.params);
                     writeLiveApoConfigNow(app);
                     app.statusMsg = L"Preset: Rich USB Stereo + 3D Surround";
                     break;
                 case IDM_PRESET_FLAT:
                     app.params = dsp::DspParams::MakeFlat();
+                    app.curveDirty = true;
                     app.dsp.setParams(app.params);
                     writeLiveApoConfigNow(app);
                     app.statusMsg = L"Preset: Flat Neutral";
@@ -1152,6 +1212,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     SendMessageW(hwnd, WM_COMMAND, IDM_DEV_BT_CONNECT, 0);
                     return 0;
                 }
+                app.curveDirty = true;
                 app.dsp.setParams(app.params);
                 scheduleLiveApoSync(app);
                 InvalidateRect(hwnd, nullptr, FALSE);
@@ -1217,6 +1278,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_BT_STATUS:
+            if (app.btScanResultPending.exchange(false, std::memory_order_acq_rel)) {
+                std::lock_guard<std::mutex> lock(app.btScanResultMutex);
+                app.btDevices = std::move(app.pendingBtDevices);
+                if (app.selectedBtIdx >= static_cast<int>(app.btDevices.size())) app.selectedBtIdx = 0;
+            }
             app.statusMsg = app.btReceiver.statusText();
             buildMenuBar(app);
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -1234,15 +1300,49 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
+            if (wParam == kTimerIdBootRetry) {
+                KillTimer(hwnd, kTimerIdBootRetry);
+                populateDevices(app);
+                if (!app.savedOutputId.empty()) {
+                    applySavedDevices(app, app.savedInputId, app.savedOutputId);
+                }
+                if (app.liveApoSync) {
+                    writeLiveApoConfigNow(app);
+                }
+                buildMenuBar(app);
+                if (!app.hiddenToTray) InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
             if (wParam == kTimerIdMeters) {
+                if (app.hiddenToTray) return 0;
+                std::wstring audioStatus = app.engine.lastStatus();
+                if (audioStatus != app.lastAudioStatus) {
+                    app.lastAudioStatus = std::move(audioStatus);
+                    app.statusMsg = app.lastAudioStatus;
+                    buildMenuBar(app);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
                 auto m = app.dsp.consumeMeters();
+                float prevL = app.meterPeakL;
+                float prevR = app.meterPeakR;
+                int prevCL = app.clipHoldL;
+                int prevCR = app.clipHoldR;
+
                 app.meterPeakL = std::max(m.peakLeft, app.meterPeakL * 0.85f);
                 app.meterPeakR = std::max(m.peakRight, app.meterPeakR * 0.85f);
                 app.meterRmsL = m.rmsLeft;
                 app.meterRmsR = m.rmsRight;
                 if (m.clippedLeft) app.clipHoldL = 20; else if (app.clipHoldL > 0) --app.clipHoldL;
                 if (m.clippedRight) app.clipHoldR = 20; else if (app.clipHoldR > 0) --app.clipHoldR;
-                InvalidateRect(hwnd, nullptr, FALSE);
+
+                bool changed = app.engine.isRunning() ||
+                               std::abs(app.meterPeakL - prevL) > 0.005f ||
+                               std::abs(app.meterPeakR - prevR) > 0.005f ||
+                               app.clipHoldL != prevCL || app.clipHoldR != prevCR;
+                if (changed) {
+                    RECT meterOnly{ 970, 394, 1076, 612 };
+                    InvalidateRect(hwnd, &meterOnly, FALSE);
+                }
             }
             return 0;
 
@@ -1257,6 +1357,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
 
+        case WM_QUERYENDSESSION:
+            app.systemShuttingDown = true;
+            return TRUE;
+
+        case WM_ENDSESSION:
+            if (wParam) {
+                app.systemShuttingDown = true;
+                saveCurrentState(app);
+            }
+            return 0;
+
         case WM_CLOSE:
             if (!app.reallyExit) {
                 hideToTray(app);
@@ -1268,12 +1379,23 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_DESTROY:
             KillTimer(hwnd, kTimerIdMeters);
             KillTimer(hwnd, kTimerIdApoSync);
+            KillTimer(hwnd, kTimerIdBootRetry);
             app.btReceiver.disconnect();
             Shell_NotifyIconW(NIM_DELETE, &app.nid);
             saveCurrentState(app);
-            restoreDefaultApo();
+            // Only restore flat default mode when the user EXPLICITLY exits SplitAmp EQ —
+            // keep config intact during Windows restart/shutdown so boot resumes seamlessly!
+            if (!app.systemShuttingDown) {
+                restoreDefaultApo();
+            }
             app.engine.stop();
             if (app.hMenu) DestroyMenu(app.hMenu);
+            if (app.backDC) {
+                SelectObject(app.backDC, app.backOldBmp);
+                DeleteObject(app.backBmp);
+                DeleteDC(app.backDC);
+                app.backDC = nullptr;
+            }
             PostQuitMessage(0);
             return 0;
     }
@@ -1338,6 +1460,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
         DispatchMessageW(&msg);
     }
 
+    if (app.btScanThread.joinable()) app.btScanThread.join();
     Gdiplus::GdiplusShutdown(app.gdiplusToken);
     return static_cast<int>(msg.wParam);
 }

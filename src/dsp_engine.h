@@ -118,7 +118,7 @@ public:
     DspEngine();
 
     void setSampleRate(double sampleRate);
-    double getSampleRate() const { return sampleRate_; }
+    double getSampleRate() const { return sampleRate_.load(std::memory_order_relaxed); }
 
     void setParams(const DspParams& params);
     DspParams getParams() const;
@@ -142,7 +142,7 @@ public:
 private:
     static float softLimit(float x, bool& clipped);
 
-    double sampleRate_ = 48000.0;
+    std::atomic<double> sampleRate_{48000.0};
 
     // Active params updated safely via version counter / critical copy
     DspParams params_;

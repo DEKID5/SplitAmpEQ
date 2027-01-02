@@ -26,6 +26,7 @@ struct BluetoothReceiver::Impl {
     std::wstring activeId;
     std::wstring activeName;
     std::thread worker;
+    std::atomic<bool> disconnectRequested{false};
 
     void joinWorker() {
         if (worker.joinable()) {
@@ -88,6 +89,11 @@ BluetoothReceiver::BluetoothReceiver() : impl_(new Impl()) {}
 
 BluetoothReceiver::~BluetoothReceiver() {
     disconnect();
+    impl_->joinWorker();
+    {
+        std::lock_guard<std::mutex> lock(impl_->connMutex);
+        impl_->closeAllLocked();
+    }
     delete impl_;
     impl_ = nullptr;
 }
@@ -147,7 +153,16 @@ void BluetoothReceiver::connectAsync(const BtDeviceInfo& device, std::function<v
         return;
     }
 
+    if (busy_.load(std::memory_order_relaxed)) {
+        {
+            std::lock_guard<std::mutex> lock(statusMutex_);
+            status_ = L"BT: A connection request is already in progress";
+        }
+        if (onStateChanged) onStateChanged();
+        return;
+    }
     impl_->joinWorker();
+    impl_->disconnectRequested.store(false, std::memory_order_relaxed);
     busy_.store(true, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lock(statusMutex_);
@@ -210,13 +225,38 @@ void BluetoothReceiver::connectAsync(const BtDeviceInfo& device, std::function<v
             status_ = L"BT: Forget & re-pair phone while SplitAmp EQ is open";
         }
 
-        busy_.store(false, std::memory_order_relaxed);
+        busy_.store(false, std::memory_order_release);
+        if (impl_->disconnectRequested.exchange(false, std::memory_order_acq_rel)) {
+            {
+                std::lock_guard<std::mutex> lock(impl_->connMutex);
+                impl_->closeAllLocked();
+            }
+            connected_.store(false, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lock(statusMutex_);
+            status_ = L"BT: Disconnected";
+        }
         if (onStateChanged) onStateChanged();
     });
 }
 
 void BluetoothReceiver::disconnect() {
-    impl_->joinWorker();
+    if (busy_.load(std::memory_order_acquire)) {
+        impl_->disconnectRequested.store(true, std::memory_order_release);
+        connected_.store(false, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lock(statusMutex_);
+            status_ = L"BT: Disconnecting...";
+        }
+        if (!busy_.load(std::memory_order_acquire)) {
+            impl_->joinWorker();
+            std::lock_guard<std::mutex> lock(impl_->connMutex);
+            impl_->closeAllLocked();
+        } else {
+            return;
+        }
+    } else {
+        impl_->joinWorker();
+    }
     {
         std::lock_guard<std::mutex> lock(impl_->connMutex);
         impl_->closeAllLocked();

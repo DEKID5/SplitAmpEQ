@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
@@ -228,6 +229,12 @@ bool AudioEngine::start(
         return false;
     }
 
+    stopWakeEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!stopWakeEvent_) {
+        outError = L"Could not create the audio engine stop event.";
+        return false;
+    }
+
     stopRequested_.store(false, std::memory_order_relaxed);
     running_.store(true, std::memory_order_relaxed);
     dsp_.resetState();
@@ -238,14 +245,28 @@ bool AudioEngine::start(
 
 void AudioEngine::stop() {
     stopRequested_.store(true, std::memory_order_relaxed);
+    if (stopWakeEvent_) {
+        SetEvent(stopWakeEvent_);
+    }
     if (thread_.joinable()) {
         thread_.join();
     }
     running_.store(false, std::memory_order_relaxed);
+    if (stopWakeEvent_) {
+        CloseHandle(stopWakeEvent_);
+        stopWakeEvent_ = nullptr;
+    }
+    setStatus(L"Stopped");
 }
 
 std::wstring AudioEngine::lastStatus() const {
+    std::lock_guard<std::mutex> lock(statusMutex_);
     return statusText_;
+}
+
+void AudioEngine::setStatus(std::wstring text) {
+    std::lock_guard<std::mutex> lock(statusMutex_);
+    statusText_ = std::move(text);
 }
 
 void AudioEngine::generateTestFrames(float* stereoFrames, size_t numFrames, double sampleRate) {
@@ -305,18 +326,26 @@ void AudioEngine::audioThreadFunc(AudioDeviceInfo inputDev, AudioDeviceInfo outp
     DWORD taskIdx = 0;
     HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIdx);
 
-    constexpr DWORD kSampleRate = 48000;
-    dsp_.setSampleRate(static_cast<double>(kSampleRate));
+    HANDLE renderEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    HANDLE captureEvent = nullptr;
 
     auto cleanup = [&]() {
+        if (captureEvent) CloseHandle(captureEvent);
+        if (renderEvent) CloseHandle(renderEvent);
         if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
         running_.store(false, std::memory_order_relaxed);
         CoUninitialize();
     };
 
+    if (!renderEvent) {
+        setStatus(L"Error: Could not create output audio event");
+        cleanup();
+        return;
+    }
+
     ComPtr<IMMDeviceEnumerator> enumerator;
     if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator)))) {
-        statusText_ = L"Error: Failed to create MMDeviceEnumerator";
+        setStatus(L"Error: Failed to create MMDeviceEnumerator");
         cleanup();
         return;
     }
@@ -324,23 +353,45 @@ void AudioEngine::audioThreadFunc(AudioDeviceInfo inputDev, AudioDeviceInfo outp
     // Open Render (Output) Device
     ComPtr<IMMDevice> renderDev;
     if (FAILED(enumerator->GetDevice(outputDev.id.c_str(), &renderDev))) {
-        statusText_ = L"Error: Could not open output device";
+        setStatus(L"Error: Could not open output device");
         cleanup();
         return;
     }
 
     ComPtr<IAudioClient> renderClient;
     if (FAILED(renderDev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(renderClient.GetAddressOf())))) {
-        statusText_ = L"Error: Could not activate output IAudioClient";
+        setStatus(L"Error: Could not activate output IAudioClient");
         cleanup();
         return;
     }
 
+    WAVEFORMATEX* outputMixFormat = nullptr;
+    if (FAILED(renderClient->GetMixFormat(&outputMixFormat)) || !outputMixFormat) {
+        setStatus(L"Error: Could not read the selected output device format");
+        cleanup();
+        return;
+    }
+    DWORD kSampleRate = outputMixFormat->nSamplesPerSec;
+    CoTaskMemFree(outputMixFormat);
+    if (kSampleRate == 0) {
+        setStatus(L"Error: The selected output device reported an invalid sample rate");
+        cleanup();
+        return;
+    }
+    dsp_.setSampleRate(static_cast<double>(kSampleRate));
+
     WAVEFORMATEX wfx = makeStereoFloatFormat(kSampleRate);
-    REFERENCE_TIME bufferDuration = 400000; // 40 ms shared buffer for ultra-smooth playback
-    DWORD renderFlags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    REFERENCE_TIME bufferDuration = 200000;
+    DWORD renderFlags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+                        AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY |
+                        AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
     if (FAILED(renderClient->Initialize(AUDCLNT_SHAREMODE_SHARED, renderFlags, bufferDuration, 0, &wfx, nullptr))) {
-        statusText_ = L"Error: Failed to initialize output audio stream";
+        setStatus(L"Error: Failed to initialize output audio stream. Check that the selected speaker is connected and enabled.");
+        cleanup();
+        return;
+    }
+    if (FAILED(renderClient->SetEventHandle(renderEvent))) {
+        setStatus(L"Error: Could not attach the output audio event");
         cleanup();
         return;
     }
@@ -350,7 +401,7 @@ void AudioEngine::audioThreadFunc(AudioDeviceInfo inputDev, AudioDeviceInfo outp
 
     ComPtr<IAudioRenderClient> renderSvc;
     if (FAILED(renderClient->GetService(IID_PPV_ARGS(&renderSvc)))) {
-        statusText_ = L"Error: Could not get IAudioRenderClient";
+        setStatus(L"Error: Could not get IAudioRenderClient");
         cleanup();
         return;
     }
@@ -359,17 +410,17 @@ void AudioEngine::audioThreadFunc(AudioDeviceInfo inputDev, AudioDeviceInfo outp
     bool useToneOnly = (inputDev.id == L"__TEST_TONE__");
     ComPtr<IAudioClient> capClient;
     ComPtr<IAudioCaptureClient> capSvc;
-    StereoRingBuffer ring(kSampleRate / 2); // 500 ms ring buffer
+    StereoRingBuffer ring(kSampleRate / 5); // 200 ms absorbs short scheduling and Bluetooth clock jitter
 
     if (!useToneOnly) {
         ComPtr<IMMDevice> captureDev;
         if (FAILED(enumerator->GetDevice(inputDev.id.c_str(), &captureDev))) {
-            statusText_ = L"Error: Could not open input device";
+            setStatus(L"Error: Could not open input device");
             cleanup();
             return;
         }
         if (FAILED(captureDev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(capClient.GetAddressOf())))) {
-            statusText_ = L"Error: Could not activate input IAudioClient";
+            setStatus(L"Error: Could not activate input IAudioClient");
             cleanup();
             return;
         }
@@ -378,28 +429,60 @@ void AudioEngine::audioThreadFunc(AudioDeviceInfo inputDev, AudioDeviceInfo outp
         if (inputDev.isLoopback) {
             capFlags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
         }
+        captureEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!captureEvent) {
+            setStatus(L"Error: Could not create input audio event");
+            cleanup();
+            return;
+        }
+        capFlags |= AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
 
         if (FAILED(capClient->Initialize(AUDCLNT_SHAREMODE_SHARED, capFlags, bufferDuration, 0, &wfx, nullptr))) {
-            statusText_ = L"Error: Failed to initialize input/loopback stream";
+            setStatus(L"Error: Failed to initialize input/loopback stream");
+            cleanup();
+            return;
+        }
+        if (FAILED(capClient->SetEventHandle(captureEvent))) {
+            setStatus(L"Error: Could not attach the input audio event");
             cleanup();
             return;
         }
         if (FAILED(capClient->GetService(IID_PPV_ARGS(&capSvc)))) {
-            statusText_ = L"Error: Could not get IAudioCaptureClient";
+            setStatus(L"Error: Could not get IAudioCaptureClient");
             cleanup();
             return;
         }
-        capClient->Start();
+        if (FAILED(capClient->Start())) {
+            setStatus(L"Error: Could not start input/loopback stream");
+            cleanup();
+            return;
+        }
     }
 
-    renderClient->Start();
-    statusText_ = useToneOnly
+    if (FAILED(renderClient->Start())) {
+        setStatus(L"Error: Could not start output stream");
+        cleanup();
+        return;
+    }
+    setStatus(useToneOnly
         ? L"Running • Test Generator → " + outputDev.name
-        : L"Running • Live DSP → " + outputDev.name;
+        : L"Running • Live DSP → " + outputDev.name);
 
     std::vector<float> workBuf(renderBufFrames * 2, 0.0f);
 
+    HANDLE waitEvents[3] = { stopWakeEvent_, renderEvent, captureEvent };
+    DWORD waitCount = captureEvent ? 3 : 2;
     while (!stopRequested_.load(std::memory_order_relaxed)) {
+        DWORD waitResult = WaitForMultipleObjects(waitCount, waitEvents, FALSE, INFINITE);
+        if (waitResult == WAIT_OBJECT_0 || stopRequested_.load(std::memory_order_relaxed)) {
+            break;
+        }
+        if (waitResult == WAIT_FAILED) {
+            setStatus(L"Error: Waiting for audio events failed");
+            break;
+        }
+        bool renderReady = waitResult == WAIT_OBJECT_0 + 1;
+
         // Drain capture packets into ring buffer
         if (capSvc) {
             UINT32 pktLen = 0;
@@ -422,12 +505,10 @@ void AudioEngine::audioThreadFunc(AudioDeviceInfo inputDev, AudioDeviceInfo outp
         }
 
         // Write processed audio to render buffer
-        bool didWork = false;
         UINT32 padding = 0;
-        if (SUCCEEDED(renderClient->GetCurrentPadding(&padding))) {
+        if (renderReady && SUCCEEDED(renderClient->GetCurrentPadding(&padding))) {
             UINT32 framesToWrite = (renderBufFrames > padding) ? (renderBufFrames - padding) : 0;
             if (framesToWrite > 0) {
-                didWork = true;
                 BYTE* outData = nullptr;
                 if (SUCCEEDED(renderSvc->GetBuffer(framesToWrite, &outData)) && outData) {
                     if (workBuf.size() < static_cast<size_t>(framesToWrite) * 2) {
@@ -449,13 +530,13 @@ void AudioEngine::audioThreadFunc(AudioDeviceInfo inputDev, AudioDeviceInfo outp
                 }
             }
         }
-
-        Sleep(didWork ? 6 : 10); // Low-CPU adaptive cadence for smooth background operation
     }
 
     renderClient->Stop();
     if (capClient) capClient->Stop();
-    statusText_ = L"Stopped";
+    if (stopRequested_.load(std::memory_order_relaxed)) {
+        setStatus(L"Stopped");
+    }
     cleanup();
 }
 

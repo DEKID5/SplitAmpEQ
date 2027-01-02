@@ -2,7 +2,10 @@
 
 #include "dsp_engine.h"
 
+#include <windows.h>
+
 #include <atomic>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -51,13 +54,16 @@ public:
 private:
     void audioThreadFunc(AudioDeviceInfo inputDev, AudioDeviceInfo outputDev);
     void generateTestFrames(float* stereoFrames, size_t numFrames, double sampleRate);
+    void setStatus(std::wstring text);
 
     dsp::DspEngine& dsp_;
     std::atomic<bool> running_{false};
     std::atomic<bool> stopRequested_{false};
     std::atomic<int> testSignal_{static_cast<int>(TestSignal::Off)};
+    HANDLE stopWakeEvent_ = nullptr;
     std::thread thread_;
 
+    mutable std::mutex statusMutex_;
     std::wstring statusText_ = L"Stopped";
     std::atomic<bool> statusDirty_{false};
 

@@ -316,34 +316,48 @@ std::wstring buildEqualizerApoConfig(const dsp::DspParams& params, const std::ws
     return out.str();
 }
 
-bool exportEqualizerApoFile(const std::wstring& path, const dsp::DspParams& params, const std::wstring& targetDeviceName) {
-    std::wstring content = buildEqualizerApoConfig(params, targetDeviceName);
+namespace {
+bool writeUtf8Atomic(const std::wstring& path, const std::wstring& content) {
     int utf8Len = WideCharToMultiByte(CP_UTF8, 0, content.c_str(), -1, nullptr, 0, nullptr, nullptr);
     if (utf8Len <= 0) return false;
-    std::string utf8(static_cast<size_t>(utf8Len - 1), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, content.c_str(), -1, utf8.data(), utf8Len, nullptr, nullptr);
+    std::string utf8(static_cast<size_t>(utf8Len), '\0');
+    if (WideCharToMultiByte(CP_UTF8, 0, content.c_str(), -1, utf8.data(), utf8Len, nullptr, nullptr) != utf8Len) {
+        return false;
+    }
+    utf8.pop_back();
 
-    HANDLE hFile = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (hFile == INVALID_HANDLE_VALUE) return false;
-    DWORD written = 0;
-    BOOL ok = WriteFile(hFile, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
-    CloseHandle(hFile);
-    return ok != FALSE;
+    // Write directly in-place with FILE_SHARE_READ|WRITE and FlushFileBuffers
+    // so Equalizer APO's ReadDirectoryChangesW(FILE_NOTIFY_CHANGE_LAST_WRITE)
+    // ALWAYS detects every single change immediately!
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        HANDLE hf = CreateFileW(
+            path.c_str(),
+            GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr,
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr
+        );
+        if (hf != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            BOOL ok = WriteFile(hf, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
+            BOOL flushed = FlushFileBuffers(hf);
+            CloseHandle(hf);
+            if (ok && static_cast<size_t>(written) == utf8.size() && flushed) return true;
+        }
+        Sleep(15);
+    }
+    return false;
+}
+} // namespace
+
+bool exportEqualizerApoFile(const std::wstring& path, const dsp::DspParams& params, const std::wstring& targetDeviceName) {
+    return writeUtf8Atomic(path, buildEqualizerApoConfig(params, targetDeviceName));
 }
 
 bool restoreDefaultEqualizerApoFile(const std::wstring& path) {
-    std::wstring content = buildDefaultBypassApoConfig();
-    int utf8Len = WideCharToMultiByte(CP_UTF8, 0, content.c_str(), -1, nullptr, 0, nullptr, nullptr);
-    if (utf8Len <= 0) return false;
-    std::string utf8(static_cast<size_t>(utf8Len - 1), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, content.c_str(), -1, utf8.data(), utf8Len, nullptr, nullptr);
-
-    HANDLE hFile = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (hFile == INVALID_HANDLE_VALUE) return false;
-    DWORD written = 0;
-    BOOL ok = WriteFile(hFile, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
-    CloseHandle(hFile);
-    return ok != FALSE;
+    return writeUtf8Atomic(path, buildDefaultBypassApoConfig());
 }
 
 bool isEqualizerApoInstalled() {
